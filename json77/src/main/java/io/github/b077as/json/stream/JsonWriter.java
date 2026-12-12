@@ -16,8 +16,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -36,9 +36,38 @@ public final class JsonWriter implements Closeable, Flushable {
     private static final byte ARRAY = 1;
     private static final byte OBJECT = 2;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+    /**
+     * For each combination of htmlSafe, scriptSafe and asciiOnly: which ASCII characters may need an
+     * escape. A marked character goes through the full rules in {@link #string}; an unmarked one is
+     * copied as it is. The tables only let common text skip that work, they decide nothing.
+     */
+    private static final boolean[][] ASCII_CANDIDATES = new boolean[8][];
+
+    static {
+        for (int flags = 0; flags < 8; flags++) {
+            boolean html = (flags & 1) != 0;
+            boolean script = (flags & 2) != 0;
+            boolean ascii = (flags & 4) != 0;
+            boolean[] table = new boolean[0x80];
+            for (int c = 0; c < 0x20; c++) {
+                table[c] = true;
+            }
+            table['"'] = true;
+            table['\\'] = true;
+            table['<'] = html || script;
+            table['>'] = html;
+            table['&'] = html;
+            table['\''] = html;
+            table[0x7F] = ascii;
+            ASCII_CANDIDATES[flags] = table;
+        }
+    }
 
     private final Appendable out;
     private final WriteOptions options;
+    private final boolean pretty;
+    private final boolean asciiOnly;
+    private final boolean[] asciiCandidates;
     private byte[] kinds = new byte[32];
     private boolean[] filled = new boolean[32];
     private int depth;
@@ -47,6 +76,10 @@ public final class JsonWriter implements Closeable, Flushable {
     private JsonWriter(Appendable out, WriteOptions options) {
         this.out = Objects.requireNonNull(out, "out");
         this.options = Objects.requireNonNull(options, "options");
+        this.pretty = options.isPretty();
+        this.asciiOnly = options.asciiOnly();
+        this.asciiCandidates = ASCII_CANDIDATES[(options.htmlSafe() ? 1 : 0) | (options.scriptSafe() ? 2 : 0)
+                | (options.asciiOnly() ? 4 : 0)];
     }
 
     public static JsonWriter of(Appendable out) {
@@ -124,7 +157,7 @@ public final class JsonWriter implements Closeable, Flushable {
         lineBreak();
         string(name);
         append(':');
-        if (options.isPretty()) {
+        if (pretty) {
             append(' ');
         }
         pendingName = true;
@@ -245,8 +278,8 @@ public final class JsonWriter implements Closeable, Flushable {
                 JsonObject object = value.asObject();
                 if (!inline(object)) {
                     beginObject();
-                    for (String name : names(object)) {
-                        name(name).value(object.get(name));
+                    for (Map.Entry<String, JsonValue> member : members(object)) {
+                        name(member.getKey()).value(member.getValue());
                     }
                     endObject();
                 }
@@ -255,12 +288,16 @@ public final class JsonWriter implements Closeable, Flushable {
         return this;
     }
 
-    private Iterable<String> names(JsonObject object) {
+    /** The members in order, or sorted by name if so configured. */
+    private Iterable<Map.Entry<String, JsonValue>> members(JsonObject object) {
         if (!options.sortKeys()) {
-            return object.names();
+            return object;
         }
-        List<String> sorted = new ArrayList<>(object.names());
-        Collections.sort(sorted);
+        List<Map.Entry<String, JsonValue>> sorted = new ArrayList<>(object.size());
+        for (Map.Entry<String, JsonValue> member : object) {
+            sorted.add(member);
+        }
+        sorted.sort(Map.Entry.comparingByKey());
         return sorted;
     }
 
@@ -299,17 +336,18 @@ public final class JsonWriter implements Closeable, Flushable {
         } else if (value instanceof JsonObject object) {
             line.append('{');
             boolean first = true;
-            for (String name : names(object)) {
+            for (Map.Entry<String, JsonValue> member : members(object)) {
                 if (!first) {
                     line.append(", ");
                 }
                 first = false;
+                String name = member.getKey();
                 if (name.length() > options.inlineWidth()) {
                     return false;
                 }
                 new JsonWriter(line, options.withIndent("")).value(name);
                 line.append(": ");
-                if (!renderInline(object.get(name), line, level + 1)) {
+                if (!renderInline(member.getValue(), line, level + 1)) {
                     return false;
                 }
             }
@@ -324,7 +362,7 @@ public final class JsonWriter implements Closeable, Flushable {
     }
 
     private void lineBreak() {
-        if (options.isPretty()) {
+        if (pretty) {
             append(options.newline());
             for (int i = 0; i < depth; i++) {
                 append(options.indent());
@@ -338,6 +376,11 @@ public final class JsonWriter implements Closeable, Flushable {
         int done = 0;
         for (int i = 0; i < length; i++) {
             char c = s.charAt(i);
+            // Fast path for the characters that are always copied unchanged.
+            if (c < 0x80 ? !asciiCandidates[c]
+                    : !asciiOnly && c != 0x2028 && c != 0x2029 && !Character.isSurrogate(c)) {
+                continue;
+            }
             String replacement = null;
             boolean hex = false;
             if (c < 0x80) {

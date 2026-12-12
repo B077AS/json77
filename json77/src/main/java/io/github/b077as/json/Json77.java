@@ -215,15 +215,34 @@ public final class Json77 {
     }
 
     public String write(Object value) {
-        StringBuilder out = new StringBuilder(128);
+        StringBuilder out = new StringBuilder(outputSizeHint);
         emit(value, out, writeOptions);
-        return out.toString();
+        return finish(out);
     }
 
     /** {@link #write} with indentation, whatever the configuration. */
     public String writePretty(Object value) {
-        StringBuilder out = new StringBuilder(256);
+        StringBuilder out = new StringBuilder(outputSizeHint);
         emit(value, out, writeOptions.isPretty() ? writeOptions : writeOptions.withIndent("  "));
+        return finish(out);
+    }
+
+    /**
+     * The length of the last text written, so that the next buffer starts at about the right size
+     * instead of doubling its way there. Shared by threads without locking: any value is just a
+     * hint. Capped, so one large document does not make the next small one allocate much.
+     */
+    private int outputSizeHint = 128;
+    private static final int MAX_OUTPUT_SIZE_HINT = 256 * 1024;
+
+    private String finish(StringBuilder out) {
+        int hint = Math.max(128, Math.min(out.length() + 16, MAX_OUTPUT_SIZE_HINT));
+        int previous = outputSizeHint;
+        // Written only when it changes by more than a quarter, so that threads sharing this mapper
+        // do not keep invalidating each other's cache line.
+        if (Math.abs(hint - previous) > previous / 4) {
+            outputSizeHint = hint;
+        }
         return out.toString();
     }
 
