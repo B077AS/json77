@@ -268,18 +268,6 @@ Strict RFC 8259 input, duplicate keys rejected, resource limits on by default, n
 
 If your Java module is named, let json77 reach your classes: `opens com.example.model to io.github.b077as.json;`
 
-## Performance
-
-A rough single-thread measurement (not JMH) on a 126 KB array of 1,000 records, JDK 25, in microseconds:
-
-| | json77 | Jackson 3.3 | Gson 2.15 |
-|---|---|---|---|
-| write objects | 540 | 350 | 520 |
-| read into objects | 1140 | 650 | 550 |
-| read as tree | 680 | 470 | 570 |
-
-json77 is not the fastest. It validates the whole document before any of your constructors run, and checks every limit on the way.
-
 ## What is not here
 
 XML, YAML, CBOR and other formats; JWT signing or verification; `$dynamicRef` in JSON Schema; downloading remote schemas.
