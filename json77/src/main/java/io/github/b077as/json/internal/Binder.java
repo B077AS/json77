@@ -95,6 +95,7 @@ public final class Binder {
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Type, Type[]> iterableArguments = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Type, Type[]> mapArguments = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Type, Type[]> propertyTypes = new ConcurrentHashMap<>();
 
     public Binder(BindConfig config) {
         this.config = config.copy();
@@ -149,25 +150,58 @@ public final class Binder {
     // ================================================================== writing
 
     private static final class Writing {
+        /** Up to this depth a scan of the open containers is cheaper than hashing. */
+        private static final int SCAN_DEPTH = 16;
+
         final JsonWriter out;
-        final IdentityHashMap<Object, Boolean> open = new IdentityHashMap<>();
+        /** The containers being written, outermost first. */
+        private Object[] stack = new Object[SCAN_DEPTH];
+        private int depth;
+        /** The same containers, once there are too many to scan. */
+        private IdentityHashMap<Object, Boolean> open;
 
         Writing(JsonWriter out) {
             this.out = out;
         }
 
         void enter(Object value) {
-            if (open.put(value, Boolean.TRUE) != null) {
+            boolean seen;
+            if (open != null) {
+                seen = open.put(value, Boolean.TRUE) != null;
+            } else {
+                seen = false;
+                for (int i = 0; i < depth; i++) {
+                    if (stack[i] == value) {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if (seen) {
                 throw new JsonBindException("cycle detected: a " + value.getClass().getName() + " contains itself "
                         + "(use @JsonIgnore on the back reference)");
             }
-            if (open.size() > io.github.b077as.json.Limits.HARD_MAX_DEPTH) {
-                throw new JsonBindException("the object graph is too deep");
+            if (depth == stack.length) {
+                if (depth >= io.github.b077as.json.Limits.HARD_MAX_DEPTH) {
+                    throw new JsonBindException("the object graph is too deep");
+                }
+                stack = java.util.Arrays.copyOf(stack,
+                        Math.min(depth * 2, io.github.b077as.json.Limits.HARD_MAX_DEPTH));
+            }
+            stack[depth++] = value;
+            if (open == null && depth > SCAN_DEPTH) {
+                open = new IdentityHashMap<>();
+                for (int i = 0; i < depth; i++) {
+                    open.put(stack[i], Boolean.TRUE);
+                }
             }
         }
 
         void exit(Object value) {
-            open.remove(value);
+            stack[--depth] = null;
+            if (open != null) {
+                open.remove(value);
+            }
         }
     }
 
@@ -206,81 +240,183 @@ public final class Binder {
             out.value(adapter.toJson(value));
             return;
         }
-        if (value instanceof JsonValue json) {
-            out.value(json);
-        } else if (value instanceof CharSequence || value instanceof Character) {
-            out.value(value.toString());
-        } else if (value instanceof Boolean || value instanceof AtomicBoolean) {
-            out.value(Boolean.parseBoolean(value.toString()));
-        } else if (value instanceof Number number) {
-            writeNumber(number, format, writing);
-        } else if (value instanceof Enum<?> constant) {
-            writeEnum(constant, out);
-        } else if (value instanceof byte[] bytes) {
-            out.value(Base64.getEncoder().encodeToString(bytes));
-        } else if (value instanceof char[] chars) {
-            out.value(new String(chars));
-        } else if (type.isArray()) {
-            writing.enter(value);
-            out.beginArray();
-            int length = Array.getLength(value);
-            for (int i = 0; i < length; i++) {
-                write(Array.get(value, i), format, writing);
+        switch (writeKindOf(type)) {
+            case JSON -> out.value((JsonValue) value);
+            case TEXT -> out.value(value.toString());
+            case BOOLEAN -> out.value(Boolean.parseBoolean(value.toString()));
+            case NUMBER -> writeNumber((Number) value, format, writing);
+            case ENUM -> writeEnum((Enum<?>) value, out);
+            case BYTES -> out.value(Base64.getEncoder().encodeToString((byte[]) value));
+            case CHARS -> out.value(new String((char[]) value));
+            case ARRAY -> {
+                writing.enter(value);
+                out.beginArray();
+                int length = Array.getLength(value);
+                for (int i = 0; i < length; i++) {
+                    write(Array.get(value, i), format, writing);
+                }
+                out.endArray();
+                writing.exit(value);
             }
-            out.endArray();
-            writing.exit(value);
-        } else if (value instanceof Optional<?> optional) {
-            write(optional.orElse(null), format, writing);
-        } else if (value instanceof OptionalInt optional) {
-            write(optional.isPresent() ? optional.getAsInt() : null, format, writing);
-        } else if (value instanceof OptionalLong optional) {
-            write(optional.isPresent() ? optional.getAsLong() : null, format, writing);
-        } else if (value instanceof OptionalDouble optional) {
-            write(optional.isPresent() ? optional.getAsDouble() : null, format, writing);
-        } else if (DateCodec.handles(type)) {
-            out.value(DateCodec.write(value, format, config));
-        } else if (value instanceof Map<?, ?> map) {
-            writeMap(map, format, writing);
-        } else if (value instanceof Path || value instanceof File || value instanceof UUID || value instanceof URI
-                || value instanceof URL || value instanceof Currency || value instanceof Charset
-                || value instanceof Pattern) {
-            // Path is also Iterable (of itself), so this must come before the collection branch.
-            out.value(value.toString());
-        } else if (value instanceof ZoneId zone) {
-            out.value(zone.getId());
-        } else if (value instanceof Locale locale) {
-            out.value(locale.toLanguageTag());
-        } else if (value instanceof InetAddress address) {
-            out.value(address.getHostAddress());
-        } else if (value instanceof AtomicReference<?> reference) {
-            writing.enter(value);
-            write(reference.get(), format, writing);
-            writing.exit(value);
-        } else if (value instanceof Iterable<?> iterable) {
-            writing.enter(value);
-            out.beginArray();
-            for (Object item : iterable) {
-                write(item, format, writing);
+            case OPTIONAL -> write(((Optional<?>) value).orElse(null), format, writing);
+            case OPTIONAL_INT -> {
+                OptionalInt optional = (OptionalInt) value;
+                write(optional.isPresent() ? optional.getAsInt() : null, format, writing);
             }
-            out.endArray();
-            writing.exit(value);
-        } else if (value instanceof Iterator<?> iterator) {
-            out.beginArray();
-            while (iterator.hasNext()) {
-                write(iterator.next(), format, writing);
+            case OPTIONAL_LONG -> {
+                OptionalLong optional = (OptionalLong) value;
+                write(optional.isPresent() ? optional.getAsLong() : null, format, writing);
             }
-            out.endArray();
-        } else if (value instanceof Stream<?> stream) {
-            try (stream) {
-                write(stream.iterator(), format, writing);
+            case OPTIONAL_DOUBLE -> {
+                OptionalDouble optional = (OptionalDouble) value;
+                write(optional.isPresent() ? optional.getAsDouble() : null, format, writing);
             }
-        } else if (value instanceof Throwable) {
-            throw new JsonBindException("refusing to serialize a Throwable (it would expose stack traces)");
-        } else if (isPlatformClass(type) || type.isHidden()) {
-            throw new JsonBindException("cannot serialize " + type.getName() + "; register a JsonAdapter for it");
-        } else {
-            writeBean(value, format, writing);
+            case DATE -> out.value(DateCodec.write(value, format, config));
+            case MAP -> writeMap((Map<?, ?>) value, format, writing);
+            case ZONE -> out.value(((ZoneId) value).getId());
+            case LOCALE -> out.value(((Locale) value).toLanguageTag());
+            case ADDRESS -> out.value(((InetAddress) value).getHostAddress());
+            case REFERENCE -> {
+                writing.enter(value);
+                write(((AtomicReference<?>) value).get(), format, writing);
+                writing.exit(value);
+            }
+            case ITERABLE -> {
+                writing.enter(value);
+                out.beginArray();
+                for (Object item : (Iterable<?>) value) {
+                    write(item, format, writing);
+                }
+                out.endArray();
+                writing.exit(value);
+            }
+            case ITERATOR -> {
+                Iterator<?> iterator = (Iterator<?>) value;
+                out.beginArray();
+                while (iterator.hasNext()) {
+                    write(iterator.next(), format, writing);
+                }
+                out.endArray();
+            }
+            case STREAM -> {
+                try (Stream<?> stream = (Stream<?>) value) {
+                    write(stream.iterator(), format, writing);
+                }
+            }
+            case THROWABLE -> throw new JsonBindException(
+                    "refusing to serialize a Throwable (it would expose stack traces)");
+            case REFUSED -> throw new JsonBindException("cannot serialize " + type.getName()
+                    + "; register a JsonAdapter for it");
+            case BEAN -> writeBean(value, format, writing);
         }
+    }
+
+    /** How a value is written, decided by its class alone. Adapters are looked up before this. */
+    private enum WriteKind {
+        JSON, TEXT, BOOLEAN, NUMBER, ENUM, BYTES, CHARS, ARRAY, OPTIONAL, OPTIONAL_INT, OPTIONAL_LONG, OPTIONAL_DOUBLE,
+        DATE, MAP, ZONE, LOCALE, ADDRESS, REFERENCE, ITERABLE, ITERATOR, STREAM, THROWABLE, REFUSED, BEAN
+    }
+
+    /** The most common final classes are answered without the cache lookup; the answers are the same. */
+    private static WriteKind writeKindOf(Class<?> type) {
+        if (type == String.class) {
+            return WriteKind.TEXT;
+        }
+        if (type == Integer.class || type == Long.class || type == Double.class) {
+            return WriteKind.NUMBER;
+        }
+        if (type == Boolean.class) {
+            return WriteKind.BOOLEAN;
+        }
+        return WRITE_KINDS.get(type);
+    }
+
+    /** Decided once per class; the order of the tests is the order of precedence. */
+    private static final ClassValue<WriteKind> WRITE_KINDS = new ClassValue<>() {
+        @Override
+        protected WriteKind computeValue(Class<?> type) {
+            return writeKind(type);
+        }
+    };
+
+    private static WriteKind writeKind(Class<?> type) {
+        if (JsonValue.class.isAssignableFrom(type)) {
+            return WriteKind.JSON;
+        }
+        if (CharSequence.class.isAssignableFrom(type) || type == Character.class) {
+            return WriteKind.TEXT;
+        }
+        if (type == Boolean.class || AtomicBoolean.class.isAssignableFrom(type)) {
+            return WriteKind.BOOLEAN;
+        }
+        if (Number.class.isAssignableFrom(type)) {
+            return WriteKind.NUMBER;
+        }
+        if (Enum.class.isAssignableFrom(type)) {
+            return WriteKind.ENUM;
+        }
+        if (type == byte[].class) {
+            return WriteKind.BYTES;
+        }
+        if (type == char[].class) {
+            return WriteKind.CHARS;
+        }
+        if (type.isArray()) {
+            return WriteKind.ARRAY;
+        }
+        if (type == Optional.class) {
+            return WriteKind.OPTIONAL;
+        }
+        if (type == OptionalInt.class) {
+            return WriteKind.OPTIONAL_INT;
+        }
+        if (type == OptionalLong.class) {
+            return WriteKind.OPTIONAL_LONG;
+        }
+        if (type == OptionalDouble.class) {
+            return WriteKind.OPTIONAL_DOUBLE;
+        }
+        if (DateCodec.handles(type)) {
+            return WriteKind.DATE;
+        }
+        if (Map.class.isAssignableFrom(type)) {
+            return WriteKind.MAP;
+        }
+        // Path is also Iterable (of itself), so this must come before the collection test.
+        for (Class<?> text : new Class<?>[] {Path.class, File.class, UUID.class, URI.class, URL.class, Currency.class,
+            Charset.class, Pattern.class}) {
+            if (text.isAssignableFrom(type)) {
+                return WriteKind.TEXT;
+            }
+        }
+        if (ZoneId.class.isAssignableFrom(type)) {
+            return WriteKind.ZONE;
+        }
+        if (Locale.class.isAssignableFrom(type)) {
+            return WriteKind.LOCALE;
+        }
+        if (InetAddress.class.isAssignableFrom(type)) {
+            return WriteKind.ADDRESS;
+        }
+        if (AtomicReference.class.isAssignableFrom(type)) {
+            return WriteKind.REFERENCE;
+        }
+        if (Iterable.class.isAssignableFrom(type)) {
+            return WriteKind.ITERABLE;
+        }
+        if (Iterator.class.isAssignableFrom(type)) {
+            return WriteKind.ITERATOR;
+        }
+        if (Stream.class.isAssignableFrom(type)) {
+            return WriteKind.STREAM;
+        }
+        if (Throwable.class.isAssignableFrom(type)) {
+            return WriteKind.THROWABLE;
+        }
+        if (isPlatformClass(type) || type.isHidden()) {
+            return WriteKind.REFUSED;
+        }
+        return WriteKind.BEAN;
     }
 
     private void writeNumber(Number number, JsonFormat format, Writing writing) {
@@ -309,10 +445,10 @@ public final class Binder {
         writing.enter(map);
         JsonWriter out = writing.out;
         out.beginObject();
-        Set<String> used = new HashSet<>();
+        Set<String> used = distinctStringKeys(map) ? null : new HashSet<>();
         for (Map.Entry<?, ?> entry : map.entrySet()) {
             String key = keyText(entry.getKey(), format);
-            if (!used.add(key)) {
+            if (used != null && !used.add(key)) {
                 throw new JsonBindException("two map keys are written as the same member name");
             }
             out.name(key);
@@ -320,6 +456,29 @@ public final class Binder {
         }
         out.endObject();
         writing.exit(map);
+    }
+
+    private static final Class<?> MAP_1 = Map.of("", "").getClass();
+    private static final Class<?> MAP_N = Map.of("", "", " ", "").getClass();
+
+    /**
+     * Whether the keys of a map are certainly distinct member names: all strings, in a JDK map whose
+     * keys are distinct by {@code equals}. Any other map has its names checked one by one.
+     */
+    private static boolean distinctStringKeys(Map<?, ?> map) {
+        Class<?> type = map.getClass();
+        boolean byEquals = type == HashMap.class || type == LinkedHashMap.class || type == ConcurrentHashMap.class
+                || type == MAP_1 || type == MAP_N
+                || type == TreeMap.class && ((TreeMap<?, ?>) map).comparator() == null;
+        if (!byEquals) {
+            return false;
+        }
+        for (Object key : map.keySet()) {
+            if (!(key instanceof String)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private String keyText(Object key, JsonFormat format) {
@@ -394,10 +553,7 @@ public final class Binder {
                 }
             }
         }
-        for (ClassModel.Property property : model.properties) {
-            if (!property.serialized()) {
-                continue;
-            }
+        for (ClassModel.Property property : model.written) {
             Object member = property.read(value);
             Inclusion include = property.include != null ? property.include : model.include;
             if (excluded(member, include)) {
@@ -496,8 +652,9 @@ public final class Binder {
 
     private Object convert(JsonValue json, Type type, JsonFormat format, Reading reading) {
         Class<?> raw = Types.raw(type);
+        ReadKind kind = readKindOf(raw);
 
-        if (JsonValue.class.isAssignableFrom(raw)) {
+        if (kind == ReadKind.JSON) {
             if (raw.isInstance(json)) {
                 return json;
             }
@@ -506,7 +663,7 @@ public final class Binder {
             }
             throw reading.fail("expected " + raw.getSimpleName() + " but found " + kind(json));
         }
-        JsonAdapter<?> adapter = config.adapters.get(raw);
+        JsonAdapter<?> adapter = config.adapters.isEmpty() ? null : config.adapters.get(raw);
         if (adapter != null) {
             if (json.isNull()) {
                 return null;
@@ -517,21 +674,25 @@ public final class Binder {
                 throw reading.fail("the adapter for " + raw.getSimpleName() + " rejected the value", e);
             }
         }
-        if (raw == Optional.class) {
-            Type element = Types.argumentsOf(type, Optional.class)[0];
-            return json.isNull() ? Optional.empty() : Optional.ofNullable(read(json, element, format, reading));
-        }
-        if (raw == OptionalInt.class) {
-            return json.isNull() ? OptionalInt.empty()
-                    : OptionalInt.of((Integer) read(json, int.class, format, reading));
-        }
-        if (raw == OptionalLong.class) {
-            return json.isNull() ? OptionalLong.empty()
-                    : OptionalLong.of((Long) read(json, long.class, format, reading));
-        }
-        if (raw == OptionalDouble.class) {
-            return json.isNull() ? OptionalDouble.empty()
-                    : OptionalDouble.of((Double) read(json, double.class, format, reading));
+        switch (kind) {
+            case OPTIONAL -> {
+                Type element = Types.argumentsOf(type, Optional.class)[0];
+                return json.isNull() ? Optional.empty() : Optional.ofNullable(read(json, element, format, reading));
+            }
+            case OPTIONAL_INT -> {
+                return json.isNull() ? OptionalInt.empty()
+                        : OptionalInt.of((Integer) read(json, int.class, format, reading));
+            }
+            case OPTIONAL_LONG -> {
+                return json.isNull() ? OptionalLong.empty()
+                        : OptionalLong.of((Long) read(json, long.class, format, reading));
+            }
+            case OPTIONAL_DOUBLE -> {
+                return json.isNull() ? OptionalDouble.empty()
+                        : OptionalDouble.of((Double) read(json, double.class, format, reading));
+            }
+            default -> {
+            }
         }
         if (json.isNull()) {
             if (raw.isPrimitive()) {
@@ -540,81 +701,190 @@ public final class Binder {
             return null;
         }
 
-        if (raw == String.class) {
-            if (config.coerceScalars && (json.kind() == JsonValue.Kind.NUMBER
-                    || json.kind() == JsonValue.Kind.BOOLEAN)) {
-                return json.toString();
+        switch (kind) {
+            case STRING -> {
+                if (config.coerceScalars && (json.kind() == JsonValue.Kind.NUMBER
+                        || json.kind() == JsonValue.Kind.BOOLEAN)) {
+                    return json.toString();
+                }
+                return text(json, reading);
             }
-            return text(json, reading);
+            case BOOLEAN -> {
+                return bool(json, reading);
+            }
+            case INT -> {
+                return number(json, format, reading).intValue();
+            }
+            case LONG -> {
+                return number(json, format, reading).longValue();
+            }
+            case DOUBLE -> {
+                return number(json, format, reading).doubleValue();
+            }
+            case FLOAT -> {
+                JsonNumber number = number(json, format, reading);
+                float value = (float) number.doubleValue();
+                if (Float.isInfinite(value) && number.isFinite()) {
+                    throw reading.fail("number is out of range for a float");
+                }
+                return value;
+            }
+            case SHORT -> {
+                return (short) bounded(number(json, format, reading), Short.MIN_VALUE, Short.MAX_VALUE, reading);
+            }
+            case BYTE -> {
+                return (byte) bounded(number(json, format, reading), Byte.MIN_VALUE, Byte.MAX_VALUE, reading);
+            }
+            case CHAR -> {
+                String text = text(json, reading);
+                if (text.length() != 1) {
+                    throw reading.fail("expected a single character");
+                }
+                return text.charAt(0);
+            }
+            case ENUM -> {
+                return readEnum(json, raw, reading);
+            }
+            case DATE -> {
+                return DateCodec.read(json, raw, format, config);
+            }
+            case ARRAY -> {
+                return readArray(json, type, raw, format, reading);
+            }
+            case PLAIN -> {
+                // Only ever plain JSON types: a declared Comparable never turns into, say, a File.
+                Object plain = plain(json);
+                if (!raw.isInstance(plain)) {
+                    throw reading.fail("a " + kind(json) + " cannot be read as " + raw.getSimpleName());
+                }
+                return plain;
+            }
+            case COLLECTION -> {
+                return readCollection(json, type, raw, format, reading);
+            }
+            case MAP -> {
+                return readMap(json, type, raw, format, reading);
+            }
+            case JDK -> {
+                return readJdk(json, type, raw, format, reading);
+            }
+            case SUBTYPE -> {
+                return readSubtype(json, type, raw, reading);
+            }
+            case ABSTRACT -> throw reading.fail("cannot instantiate " + raw.getName()
+                    + ": make it sealed, add @JsonSubTypes, or register a JsonAdapter");
+            default -> {
+                return readBean(unwrap(json, raw), type, raw, reading);
+            }
         }
-        if (raw == boolean.class || raw == Boolean.class) {
-            return bool(json, reading);
+    }
+
+    /** How a declared type is read, decided by its class alone. Adapters are looked up before this. */
+    private enum ReadKind {
+        JSON, OPTIONAL, OPTIONAL_INT, OPTIONAL_LONG, OPTIONAL_DOUBLE, STRING, BOOLEAN, INT, LONG, DOUBLE, FLOAT, SHORT,
+        BYTE, CHAR, ENUM, DATE, ARRAY, PLAIN, COLLECTION, MAP, JDK, SUBTYPE, ABSTRACT, BEAN
+    }
+
+    /** The most common classes are answered without the cache lookup; the answers are the same. */
+    private static ReadKind readKindOf(Class<?> raw) {
+        if (raw == String.class) {
+            return ReadKind.STRING;
         }
         if (raw == int.class || raw == Integer.class) {
-            return number(json, format, reading).intValue();
+            return ReadKind.INT;
         }
         if (raw == long.class || raw == Long.class) {
-            return number(json, format, reading).longValue();
+            return ReadKind.LONG;
         }
         if (raw == double.class || raw == Double.class) {
-            return number(json, format, reading).doubleValue();
+            return ReadKind.DOUBLE;
+        }
+        if (raw == boolean.class || raw == Boolean.class) {
+            return ReadKind.BOOLEAN;
+        }
+        return READ_KINDS.get(raw);
+    }
+
+    /** Decided once per class; the order of the tests is the order of precedence. */
+    private static final ClassValue<ReadKind> READ_KINDS = new ClassValue<>() {
+        @Override
+        protected ReadKind computeValue(Class<?> type) {
+            return readKind(type);
+        }
+    };
+
+    private static ReadKind readKind(Class<?> raw) {
+        if (JsonValue.class.isAssignableFrom(raw)) {
+            return ReadKind.JSON;
+        }
+        if (raw == Optional.class) {
+            return ReadKind.OPTIONAL;
+        }
+        if (raw == OptionalInt.class) {
+            return ReadKind.OPTIONAL_INT;
+        }
+        if (raw == OptionalLong.class) {
+            return ReadKind.OPTIONAL_LONG;
+        }
+        if (raw == OptionalDouble.class) {
+            return ReadKind.OPTIONAL_DOUBLE;
+        }
+        if (raw == String.class) {
+            return ReadKind.STRING;
+        }
+        if (raw == boolean.class || raw == Boolean.class) {
+            return ReadKind.BOOLEAN;
+        }
+        if (raw == int.class || raw == Integer.class) {
+            return ReadKind.INT;
+        }
+        if (raw == long.class || raw == Long.class) {
+            return ReadKind.LONG;
+        }
+        if (raw == double.class || raw == Double.class) {
+            return ReadKind.DOUBLE;
         }
         if (raw == float.class || raw == Float.class) {
-            JsonNumber number = number(json, format, reading);
-            float value = (float) number.doubleValue();
-            if (Float.isInfinite(value) && number.isFinite()) {
-                throw reading.fail("number is out of range for a float");
-            }
-            return value;
+            return ReadKind.FLOAT;
         }
         if (raw == short.class || raw == Short.class) {
-            return (short) bounded(number(json, format, reading), Short.MIN_VALUE, Short.MAX_VALUE, reading);
+            return ReadKind.SHORT;
         }
         if (raw == byte.class || raw == Byte.class) {
-            return (byte) bounded(number(json, format, reading), Byte.MIN_VALUE, Byte.MAX_VALUE, reading);
+            return ReadKind.BYTE;
         }
         if (raw == char.class || raw == Character.class) {
-            String text = text(json, reading);
-            if (text.length() != 1) {
-                throw reading.fail("expected a single character");
-            }
-            return text.charAt(0);
+            return ReadKind.CHAR;
         }
         if (raw.isEnum()) {
-            return readEnum(json, raw, reading);
+            return ReadKind.ENUM;
         }
         if (DateCodec.handles(raw)) {
-            return DateCodec.read(json, raw, format, config);
+            return ReadKind.DATE;
         }
         if (raw.isArray()) {
-            return readArray(json, type, raw, format, reading);
+            return ReadKind.ARRAY;
         }
         if (raw == Object.class || raw == java.io.Serializable.class || raw == Comparable.class
                 || raw == CharSequence.class || raw == Number.class) {
-            // Only ever plain JSON types: a declared Comparable never turns into, say, a File.
-            Object plain = plain(json);
-            if (!raw.isInstance(plain)) {
-                throw reading.fail("a " + kind(json) + " cannot be read as " + raw.getSimpleName());
-            }
-            return plain;
+            return ReadKind.PLAIN;
         }
         if (raw == Iterable.class || Collection.class.isAssignableFrom(raw)) {
-            return readCollection(json, type, raw, format, reading);
+            return ReadKind.COLLECTION;
         }
         if (Map.class.isAssignableFrom(raw)) {
-            return readMap(json, type, raw, format, reading);
+            return ReadKind.MAP;
         }
         if (isPlatformClass(raw)) {
-            return readJdk(json, type, raw, format, reading);
+            return ReadKind.JDK;
         }
         if (Hierarchy.isBase(raw)) {
-            return readSubtype(json, type, raw, reading);
+            return ReadKind.SUBTYPE;
         }
         if (raw.isInterface() || Modifier.isAbstract(raw.getModifiers())) {
-            throw reading.fail("cannot instantiate " + raw.getName()
-                    + ": make it sealed, add @JsonSubTypes, or register a JsonAdapter");
+            return ReadKind.ABSTRACT;
         }
-        return readBean(unwrap(json, raw), type, raw, reading);
+        return ReadKind.BEAN;
     }
 
     private static String kind(JsonValue json) {
@@ -700,6 +970,11 @@ public final class Binder {
             return number.doubleValue();
         }
         if (number.isIntegerLiteral()) {
+            if (number.text().length() <= 18) {
+                // At most 18 characters, so certainly a long: no BigInteger needed.
+                long value = number.longValue();
+                return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? (Number) (int) value : value;
+            }
             BigInteger integer = number.bigIntegerValue();
             if (integer.bitLength() < 32) {
                 return integer.intValue();
@@ -1100,9 +1375,13 @@ public final class Binder {
         return wrapped ? payload(object, tagging) : json;
     }
 
+    private static final Map<Class<?>, Object> PRIMITIVE_DEFAULTS = Map.of(boolean.class, false, char.class, '\0',
+            byte.class, (byte) 0, short.class, (short) 0, int.class, 0, long.class, 0L, float.class, 0f,
+            double.class, 0d);
+
     private static Object defaultValue(Class<?> type) {
         if (type.isPrimitive()) {
-            return Array.get(Array.newInstance(type, 1), 0);
+            return PRIMITIVE_DEFAULTS.get(type);
         }
         if (type == Optional.class) {
             return Optional.empty();
@@ -1149,6 +1428,17 @@ public final class Binder {
         }
     }
 
+    /** The declared type of each property, by index, with the type arguments of {@code type} filled in. */
+    private Type[] propertyTypes(Type type, ClassModel model, Map<java.lang.reflect.TypeVariable<?>, Type> variables) {
+        return propertyTypes.computeIfAbsent(type, t -> {
+            Type[] declared = new Type[model.properties.size()];
+            for (ClassModel.Property property : model.properties) {
+                declared[property.index] = Types.substitute(property.type, variables);
+            }
+            return declared;
+        });
+    }
+
     private Object readBean(JsonValue json, Type type, Class<?> raw, Reading reading) {
         ClassModel model = model(raw);
         Map<java.lang.reflect.TypeVariable<?>, Type> variables = typeVariables.computeIfAbsent(type, Types::variables);
@@ -1169,6 +1459,7 @@ public final class Binder {
         Object[] values = new Object[model.properties.size()];
         boolean[] present = new boolean[values.length];
         Map<String, Object> extras = model.extras == null ? Map.of() : new LinkedHashMap<>();
+        Type[] declared = null;
         for (Map.Entry<String, JsonValue> entry : object) {
             String name = entry.getKey();
             ClassModel.Property property = model.byInputName.get(name);
@@ -1199,8 +1490,10 @@ public final class Binder {
                 throw reading.fail("property '" + property.jsonName + "' is given twice (name and alias)");
             }
             reading.path.add(name);
-            Type declared = Types.substitute(property.type, variables);
-            values[property.index] = read(entry.getValue(), declared, property.format, reading);
+            if (declared == null) {
+                declared = propertyTypes(type, model, variables);
+            }
+            values[property.index] = read(entry.getValue(), declared[property.index], property.format, reading);
             present[property.index] = true;
             reading.path.remove(reading.path.size() - 1);
         }
@@ -1213,8 +1506,8 @@ public final class Binder {
 
         Object instance;
         if (model.creator != null) {
-            Object[] arguments = new Object[model.creator.getParameterCount()];
-            Class<?>[] parameterTypes = model.creator.getParameterTypes();
+            Class<?>[] parameterTypes = model.creatorParameterTypes;
+            Object[] arguments = new Object[parameterTypes.length];
             for (ClassModel.Property property : model.creatorProperties) {
                 int index = property.creatorIndex;
                 if (property.extras) {

@@ -68,7 +68,7 @@ public final class JsonReader implements Closeable {
     private final Syntax syntax;
     private final Reader in;
 
-    private final char[] buffer = new char[BUFFER_SIZE];
+    private final char[] buffer;
     private int position;
     private int end;
     /** Characters that were in the buffer before the current content. */
@@ -91,11 +91,14 @@ public final class JsonReader implements Closeable {
     private long values;
     private long documentStart;
 
-    private JsonReader(Reader in, ReadOptions options) {
+    /** {@code length} is how many characters the input has at most, or -1 if that is unknown. */
+    private JsonReader(Reader in, ReadOptions options, long length) {
         this.in = Objects.requireNonNull(in, "input");
         this.options = Objects.requireNonNull(options, "options");
         this.limits = options.limits();
         this.syntax = options.syntax();
+        // A short input gets a buffer of its own size. At least 1, or read() would keep returning 0.
+        this.buffer = new char[length < 0 ? BUFFER_SIZE : (int) Math.max(1, Math.min(BUFFER_SIZE, length))];
     }
 
     public static JsonReader of(String json) {
@@ -103,22 +106,27 @@ public final class JsonReader implements Closeable {
     }
 
     public static JsonReader of(String json, ReadOptions options) {
-        return new JsonReader(new StringReader(json), options);
+        return new JsonReader(new StringReader(json), options, json.length());
     }
 
     public static JsonReader of(Reader reader, ReadOptions options) {
-        return new JsonReader(reader, options);
+        return new JsonReader(reader, options, -1);
     }
 
     /** UTF-8 input. Malformed byte sequences are rejected, never replaced. */
     public static JsonReader of(InputStream stream, ReadOptions options) {
-        return new JsonReader(new InputStreamReader(stream, StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)), options);
+        return utf8(stream, options, -1);
     }
 
     public static JsonReader of(byte[] utf8, ReadOptions options) {
-        return of(new ByteArrayInputStream(utf8), options);
+        // UTF-8 never has more characters than bytes.
+        return utf8(new ByteArrayInputStream(utf8), options, utf8.length);
+    }
+
+    private static JsonReader utf8(InputStream stream, ReadOptions options, long length) {
+        return new JsonReader(new InputStreamReader(stream, StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)), options, length);
     }
 
     // ------------------------------------------------------------------ input
@@ -379,6 +387,55 @@ public final class JsonReader implements Closeable {
     /** Numbers, {@code true}, {@code false} and {@code null}. */
     private Token bareWord() {
         int max = Math.max(limits.maxNumberLength(), "-Infinity".length());
+        // Fast path: the word ends inside the buffer, within the limit.
+        int start = position;
+        int stop = (int) Math.min(end, (long) start + max + 1);
+        int p = start;
+        while (p < stop && !isDelimiter(buffer[p])) {
+            p++;
+        }
+        String text;
+        if (p < end && p - start <= max) {
+            int length = p - start;
+            if (length == 0) {
+                throw error("unexpected character " + describe(buffer[p]));
+            }
+            position = p;
+            if (isWord(start, length, "true") || isWord(start, length, "false")) {
+                scalar = length == 4 ? "true" : "false";
+                return Token.BOOLEAN;
+            }
+            if (isWord(start, length, "null")) {
+                return Token.NULL;
+            }
+            text = new String(buffer, start, length);
+        } else {
+            text = bareWordAcrossBuffers(max);
+            if (text.equals("true") || text.equals("false")) {
+                scalar = text;
+                return Token.BOOLEAN;
+            }
+            if (text.equals("null")) {
+                return Token.NULL;
+            }
+        }
+        return number(text);
+    }
+
+    private boolean isWord(int start, int length, String word) {
+        if (length != word.length()) {
+            return false;
+        }
+        for (int i = 0; i < length; i++) {
+            if (buffer[start + i] != word.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** A word that may continue past the end of the buffer; also reports words over the limit. */
+    private String bareWordAcrossBuffers(int max) {
         StringBuilder word = new StringBuilder(16);
         for (int c = current(); c >= 0 && !isDelimiter(c); c = current()) {
             if (word.length() >= max) {
@@ -390,14 +447,10 @@ public final class JsonReader implements Closeable {
         if (word.length() == 0) {
             throw error("unexpected character " + describe(current()));
         }
-        String text = word.toString();
-        if (text.equals("true") || text.equals("false")) {
-            scalar = text;
-            return Token.BOOLEAN;
-        }
-        if (text.equals("null")) {
-            return Token.NULL;
-        }
+        return word.toString();
+    }
+
+    private Token number(String text) {
         if (!JsonNumber.isJsonNumber(text)) {
             String normalized = syntax == Syntax.JSON5 ? normalizeJson5Number(text) : null;
             if (normalized == null) {

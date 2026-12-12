@@ -6,6 +6,15 @@ they do.
 
 The latest version is the one on [Maven Central](https://central.sonatype.com/artifact/io.github.b077as/json77).
 
+## Unreleased
+
+### Changed
+- **Faster.** Writing objects is about 20-30% faster, reading them about 10-15% faster, and a small document takes
+  40% less time to read. Parsed trees take less memory: objects of up to 16 members no longer use a hash map.
+  No change in what is accepted, rejected or written.
+- `JsonObject.names()` and `asMap()` are documented as read-only views that follow later changes, as they already
+  were.
+
 ## 0.1.0 - 2026-12-12
 
 First release.

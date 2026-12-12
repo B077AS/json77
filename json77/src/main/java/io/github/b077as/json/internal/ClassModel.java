@@ -15,6 +15,9 @@ import io.github.b077as.json.bind.Inclusion;
 import io.github.b077as.json.bind.NamingStrategy;
 
 import java.lang.annotation.Annotation;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Constructor;
@@ -111,13 +114,32 @@ final class ClassModel {
                     && (creatorIndex >= 0 || field != null || setter != null);
         }
 
+        /**
+         * The getter or field as a method handle of type {@code (Object)Object}, made on first use from
+         * the member that was already made accessible. Faster than {@code Method.invoke}; no other access.
+         */
+        private MethodHandle reader;
+
         Object read(Object instance) {
+            MethodHandle handle = reader;
+            if (handle == null) {
+                try {
+                    MethodHandle direct = getter != null ? MethodHandles.lookup().unreflect(getter)
+                            : MethodHandles.lookup().unreflectGetter(field);
+                    handle = direct.asType(MethodType.methodType(Object.class, Object.class));
+                } catch (IllegalAccessException e) {
+                    throw new JsonBindException("cannot read '" + javaName + "'", e, null);
+                }
+                // A benign race: every thread makes an equivalent, immutable handle.
+                reader = handle;
+            }
             try {
-                return getter != null ? getter.invoke(instance) : field.get(instance);
-            } catch (InvocationTargetException e) {
-                throw new JsonBindException("the accessor of '" + javaName + "' failed", e.getCause(), null);
-            } catch (ReflectiveOperationException e) {
-                throw new JsonBindException("cannot read '" + javaName + "'", e, null);
+                return (Object) handle.invokeExact(instance);
+            } catch (Throwable e) {
+                // As Method.invoke would have wrapped it in an InvocationTargetException.
+                throw getter != null
+                        ? new JsonBindException("the accessor of '" + javaName + "' failed", e, null)
+                        : new JsonBindException("cannot read '" + javaName + "'", e, null);
             }
         }
 
@@ -142,6 +164,10 @@ final class ClassModel {
 
     final Class<?> type;
     final List<Property> properties;
+    /** The properties that are written, in order. */
+    final List<Property> written;
+    /** The parameter types of {@link #creator}, or null without one. */
+    final Class<?>[] creatorParameterTypes;
     final Map<String, Property> byInputName = new HashMap<>();
     final Set<String> ignoredNames = new HashSet<>();
     final Set<String> outputNames = new HashSet<>();
@@ -222,6 +248,16 @@ final class ClassModel {
         JsonNaming naming = type.getAnnotation(JsonNaming.class);
         name(naming != null ? naming.value() : foreignNaming != null ? foreignNaming : config.naming,
                 classIgnored, readOnly, writeOnly);
+
+        // Everything is decided by now: keep the answers the binder asks for on every instance.
+        List<Property> serialized = new ArrayList<>();
+        for (Property property : properties) {
+            if (property.serialized()) {
+                serialized.add(property);
+            }
+        }
+        this.written = List.copyOf(serialized);
+        this.creatorParameterTypes = creator == null ? null : creator.getParameterTypes();
     }
 
     private static void refuseUnsupported(Class<?> type) {
