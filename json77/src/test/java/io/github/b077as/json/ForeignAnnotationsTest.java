@@ -11,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreType;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonManagedReference;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
@@ -218,7 +219,8 @@ class ForeignAnnotationsTest {
     }
 
     static class Unwraps {
-        @JsonUnwrapped
+        public String name = "u";
+        @JsonUnwrapped(prefix = "server_")
         public Server server = new Server();
     }
 
@@ -227,13 +229,27 @@ class ForeignAnnotationsTest {
         public Long id = 1L;
     }
 
+    @Test
+    void jacksonUnwrappedAndPropertyOrderAreHonoured() {
+        sameAsJackson(new Unwraps());
+        assertEquals("{\"name\":\"u\",\"server_secretKey\":\"do-not-send\"}", Json.write(new Unwraps()));
+        assertEquals("k", Json.read("{\"server_secretKey\":\"k\"}", Unwraps.class).server.secretKey);
+        assertEquals(Json.write(new Ordered()), JACKSON.writeValueAsString(new Ordered()));
+    }
+
+    @JsonPropertyOrder(value = {"c"}, alphabetic = true)
+    static class Ordered {
+        public int b = 2;
+        public int c = 3;
+        public int a = 1;
+    }
+
     /** What cannot be honoured is refused, never silently dropped. */
     @Test
     void unsupportedAnnotationsFailLoudly() {
         record Holds(Dangerous d) {
         }
         assertThrows(JsonBindException.class, () -> Json.read("{\"d\":{\"@class\":\"java.io.File\"}}", Holds.class));
-        assertThrows(JsonBindException.class, () -> Json.write(new Unwraps()));
         assertThrows(JsonBindException.class, () -> Json.write(new Serialised()));
     }
 

@@ -30,6 +30,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Set;
 import java.util.Spliterator;
 import java.util.Spliterators;
 import java.util.stream.Stream;
@@ -310,6 +311,15 @@ public final class Json77 {
         return binder.schema(type);
     }
 
+    /**
+     * The member names, as this mapper reads and writes them, of the {@code @JsonSecret} properties
+     * of a type and of the types it contains. {@link io.github.b077as.json.tools.Redactor#forType} uses
+     * them to mask logged JSON.
+     */
+    public Set<String> secretNames(Type type) {
+        return binder.secretNames(type);
+    }
+
     // ------------------------------------------------------------------ streaming
 
     public JsonReader reader(String json) {
@@ -567,6 +577,25 @@ public final class Json77 {
 
         public Builder unknownEnumAsNull() {
             config.unknownEnumAsNull = true;
+            return this;
+        }
+
+        /** Accept enum values in any letter case: {@code "red"} and {@code "Red"} for {@code RED}. */
+        public Builder caseInsensitiveEnums() {
+            config.caseInsensitiveEnums = true;
+            return this;
+        }
+
+        /**
+         * Enforce the Jakarta (or javax) Bean Validation constraints of your classes while reading:
+         * {@code @NotNull}, {@code @NotEmpty}, {@code @NotBlank}, {@code @Size}, {@code @Min}, {@code @Max},
+         * {@code @DecimalMin}, {@code @DecimalMax}, {@code @Positive}, {@code @Negative} (and their
+         * {@code OrZero} forms) and {@code @Pattern}, on fields, record components and creator parameters.
+         * They are checked before the object is built, without the validation API. Constraints of
+         * other groups, and other constraints, are left to Bean Validation.
+         */
+        public Builder checkConstraints() {
+            config.checkConstraints = true;
             return this;
         }
 

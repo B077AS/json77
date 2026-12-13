@@ -32,6 +32,10 @@ public class Json77Properties {
     private boolean includeGetters;
     /** Bind only fields carrying Gson's {@code @Expose}. */
     private boolean gsonExposeOnly;
+    /** Accept enum values in any letter case. */
+    private boolean caseInsensitiveEnums;
+    /** Enforce Bean Validation constraints ({@code @NotNull}, {@code @Size}, {@code @Min}...) while reading. */
+    private boolean checkConstraints;
     private final Limit limits = new Limit();
 
     /** Resource limits applied to incoming JSON. */
@@ -192,6 +196,22 @@ public class Json77Properties {
 
     public void setGsonExposeOnly(boolean gsonExposeOnly) {
         this.gsonExposeOnly = gsonExposeOnly;
+    }
+
+    public boolean isCaseInsensitiveEnums() {
+        return caseInsensitiveEnums;
+    }
+
+    public void setCaseInsensitiveEnums(boolean caseInsensitiveEnums) {
+        this.caseInsensitiveEnums = caseInsensitiveEnums;
+    }
+
+    public boolean isCheckConstraints() {
+        return checkConstraints;
+    }
+
+    public void setCheckConstraints(boolean checkConstraints) {
+        this.checkConstraints = checkConstraints;
     }
 
     public Limit getLimits() {

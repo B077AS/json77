@@ -1,9 +1,12 @@
 package io.github.b077as.json.tools;
 
+import io.github.b077as.json.Json;
+import io.github.b077as.json.Json77;
 import io.github.b077as.json.JsonArray;
 import io.github.b077as.json.JsonObject;
 import io.github.b077as.json.JsonValue;
 
+import java.lang.reflect.Type;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -39,6 +42,23 @@ public final class Redactor {
 
     public static Redactor defaults() {
         return DEFAULTS;
+    }
+
+    /**
+     * The defaults, plus every {@code @JsonSecret} property of this type and of the types it
+     * contains, under the names the default mapper uses:
+     *
+     * <pre>{@code
+     * log.info("login {}", Redactor.forType(LoginRequest.class).redact(body));
+     * }</pre>
+     */
+    public static Redactor forType(Type type) {
+        return forType(Json.mapper(), type);
+    }
+
+    /** As {@link #forType(Type)}, with the member names of this mapper (its naming strategy, for example). */
+    public static Redactor forType(Json77 mapper, Type type) {
+        return DEFAULTS.and(mapper.secretNames(type).toArray(new String[0]));
     }
 
     /** Also masks members with these names. */

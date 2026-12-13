@@ -25,6 +25,8 @@ public final class BindConfig {
     public boolean unknownEnumAsNull;
     public boolean gsonExposeOnly;
     public boolean includeGetters;
+    public boolean checkConstraints;
+    public boolean caseInsensitiveEnums;
     public final Map<Class<?>, JsonAdapter<?>> adapters = new HashMap<>();
     public final Map<Class<?>, Class<?>> mixins = new HashMap<>();
 
@@ -42,6 +44,8 @@ public final class BindConfig {
         copy.unknownEnumAsNull = unknownEnumAsNull;
         copy.gsonExposeOnly = gsonExposeOnly;
         copy.includeGetters = includeGetters;
+        copy.checkConstraints = checkConstraints;
+        copy.caseInsensitiveEnums = caseInsensitiveEnums;
         copy.adapters.putAll(adapters);
         copy.mixins.putAll(mixins);
         return copy;

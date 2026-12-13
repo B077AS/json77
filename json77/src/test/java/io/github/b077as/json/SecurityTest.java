@@ -468,4 +468,26 @@ class SecurityTest {
         assertInstanceOf(IllegalArgumentException.class, error.getCause());
         assertEquals(5, Json.read("{\"amount\":5}", Checked.class).amount);
     }
+
+    record Guarded(@jakarta.validation.constraints.Pattern(regexp = "(a+)+b") String text) {
+    }
+
+    /** A backtracking pattern in a constraint runs on input under the same step budget as JSONPath and Schema. */
+    @Test
+    void constraintPatternsCannotBeUsedForReDoS() {
+        Json77 json = Json.builder().checkConstraints().build();
+        String attack = "{\"text\":\"" + "a".repeat(5_000) + "\"}";
+        assertTimeoutPreemptively(QUICK,
+                () -> assertThrows(JsonException.class, () -> json.read(attack, Guarded.class)));
+    }
+
+    record Endless(String name, @io.github.b077as.json.annotation.JsonDefault("{}") Endless next) {
+    }
+
+    /** A default that contains itself would recurse forever: it is refused when the class is first used. */
+    @Test
+    void selfContainingDefaultsAreRefused() {
+        assertTimeoutPreemptively(QUICK, () -> assertThrows(JsonBindException.class,
+                () -> Json.read("{\"name\":\"n\"}", Endless.class)));
+    }
 }
