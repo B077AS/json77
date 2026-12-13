@@ -212,24 +212,7 @@ final class SchemaGenerator {
             properties.put(tag.getKey(), new JsonObject().put("const", tag.getValue()));
             required.add(tag.getKey());
         }
-        var variables = Types.variables(type);
-        for (ClassModel.Property property : model.properties) {
-            if (!property.serialized() && !property.deserialized()) {
-                continue;
-            }
-            JsonObject schema = property.secret ? type("string")
-                    : schema(Types.substitute(property.type, variables));
-            if (property.access == JsonProperty.Access.READ_ONLY) {
-                schema.put("readOnly", true);
-            } else if (property.access == JsonProperty.Access.WRITE_ONLY) {
-                schema.put("writeOnly", true);
-            }
-            properties.put(property.jsonName, schema);
-            boolean primitive = property.creatorIndex >= 0 && Types.raw(property.type).isPrimitive();
-            if ((property.required || primitive) && (tag == null || !tag.getKey().equals(property.jsonName))) {
-                required.add(property.jsonName);
-            }
-        }
+        members(model, type, "", "", properties, required, tag);
         JsonObject result = type("object").put("properties", properties);
         if (!required.isEmpty()) {
             result.put("required", required);
@@ -238,5 +221,42 @@ final class SchemaGenerator {
             result.put("additionalProperties", false);
         }
         return result;
+    }
+
+    /** The members of one class, under a prefix and suffix when they are unwrapped into another. */
+    private void members(ClassModel model, Type type, String prefix, String suffix, JsonObject properties,
+                         JsonArray required, Map.Entry<String, String> tag) {
+        var variables = Types.variables(type);
+        for (ClassModel.Property property : model.properties) {
+            if (property.ignored || property.extras || !property.serialized() && !property.deserialized()) {
+                continue;
+            }
+            Type declared = Types.substitute(property.type, variables);
+            if (property.unwrapped) {
+                members(binder.model(Types.raw(declared)), declared, prefix + property.unwrapPrefix,
+                        property.unwrapSuffix + suffix, properties, new JsonArray(), null);
+                continue;
+            }
+            String name = prefix + property.jsonName + suffix;
+            JsonObject schema = property.secret ? type("string") : schema(declared);
+            if (property.access == JsonProperty.Access.READ_ONLY) {
+                schema.put("readOnly", true);
+            } else if (property.access == JsonProperty.Access.WRITE_ONLY) {
+                schema.put("writeOnly", true);
+            }
+            if (property.defaultJson != null) {
+                schema.put("default", property.defaultJson.deepCopy());
+            }
+            boolean needed = property.required;
+            for (Constraint constraint : property.constraints) {
+                needed |= constraint.describe(schema, declared);
+            }
+            properties.put(name, schema);
+            boolean primitive = property.creatorIndex >= 0 && Types.raw(property.type).isPrimitive()
+                    && property.defaultJson == null;
+            if ((needed || primitive) && (tag == null || !tag.getKey().equals(name))) {
+                required.add(name);
+            }
+        }
     }
 }

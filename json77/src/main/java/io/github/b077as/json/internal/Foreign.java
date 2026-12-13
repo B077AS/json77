@@ -138,7 +138,12 @@ final class Foreign {
                     }
                 }
             }
-            case "JsonUnwrapped", "JsonView", "JsonFilter", "JsonIdentityInfo", "JsonRawValue", "JsonIncludeProperties",
+            case "JsonUnwrapped" -> {
+                if (!Boolean.FALSE.equals(value(annotation, "enabled"))) {
+                    property.unwrap(text(annotation, "prefix"), text(annotation, "suffix"));
+                }
+            }
+            case "JsonView", "JsonFilter", "JsonIdentityInfo", "JsonRawValue", "JsonIncludeProperties",
                  "JacksonInject" -> throw unsupported(annotation, "map the object to a DTO, or register a JsonAdapter");
             default -> {
                 // Creator, type and naming annotations are read elsewhere; the rest only document.
@@ -180,9 +185,10 @@ final class Foreign {
         return switch (value) {
             case "NON_NULL", "NON_ABSENT" -> Inclusion.NON_NULL;
             case "NON_EMPTY" -> Inclusion.NON_EMPTY;
+            case "NON_DEFAULT" -> Inclusion.NON_DEFAULT;
             case "ALWAYS" -> Inclusion.ALWAYS;
             case "USE_DEFAULTS" -> null;
-            default -> throw unsupported(annotation, "only ALWAYS, NON_NULL and NON_EMPTY are available");
+            default -> throw unsupported(annotation, "only ALWAYS, NON_NULL, NON_EMPTY and NON_DEFAULT are available");
         };
     }
 

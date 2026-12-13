@@ -1,5 +1,6 @@
 package io.github.b077as.json;
 
+import io.github.b077as.json.annotation.JsonDefault;
 import io.github.b077as.json.annotation.JsonFormat;
 import io.github.b077as.json.annotation.JsonIgnore;
 import io.github.b077as.json.annotation.JsonProperty;
@@ -13,6 +14,9 @@ import io.github.b077as.json.schema.JsonSchema;
 import io.github.b077as.json.tools.JsonInspector;
 import io.github.b077as.json.tools.RecordGenerator;
 import io.github.b077as.json.tools.Redactor;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -23,6 +27,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Every example in the README, so that the README cannot promise what does not work. */
@@ -108,6 +113,26 @@ class ReadmeExamplesTest {
         Account account = new Account("ann", "hash", "key", LocalDate.of(1990, 3, 4));
         assertEquals("{\"user_name\":\"ann\",\"apiKey\":\"******\",\"birthday\":\"04/03/1990\"}",
                 Json.write(account));
+    }
+
+    record Signup(@NotBlank @Size(max = 32) String user,
+                  @Min(13) int age,
+                  @JsonDefault("\"en\"") String locale) {
+    }
+
+    record Login(String user, @JsonSecret String recovery) {
+    }
+
+    @Test
+    void defaultsConstraintsAndRedaction() {
+        Json77 json = Json77.builder().checkConstraints().build();
+        assertEquals(new Signup("ann", 30, "en"), json.read("{\"user\":\"ann\",\"age\":30}", Signup.class));
+        JsonBindException error = assertThrows(JsonBindException.class,
+                () -> json.read("{\"user\":\" \",\"age\":30}", Signup.class));
+        assertEquals("must not be blank at $.user", error.getMessage());
+        JsonValue body = Json.obj("user", "ann", "recovery", "x");
+        assertEquals("{\"user\":\"ann\",\"recovery\":\"******\"}",
+                Redactor.forType(Login.class).redact(body).toString());
     }
 
     @Test

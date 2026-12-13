@@ -1,18 +1,25 @@
 package io.github.b077as.json.internal;
 
 import io.github.b077as.json.JsonBindException;
+import io.github.b077as.json.JsonException;
+import io.github.b077as.json.JsonValue;
+import io.github.b077as.json.ReadOptions;
 import io.github.b077as.json.annotation.JsonAsValue;
 import io.github.b077as.json.annotation.JsonCreator;
+import io.github.b077as.json.annotation.JsonDefault;
 import io.github.b077as.json.annotation.JsonExtras;
 import io.github.b077as.json.annotation.JsonFormat;
 import io.github.b077as.json.annotation.JsonIgnore;
 import io.github.b077as.json.annotation.JsonInclude;
 import io.github.b077as.json.annotation.JsonNaming;
+import io.github.b077as.json.annotation.JsonOrder;
 import io.github.b077as.json.annotation.JsonProperty;
 import io.github.b077as.json.annotation.JsonSecret;
 import io.github.b077as.json.annotation.JsonStrict;
+import io.github.b077as.json.annotation.JsonUnwrapped;
 import io.github.b077as.json.bind.Inclusion;
 import io.github.b077as.json.bind.NamingStrategy;
+import io.github.b077as.json.stream.JsonReader;
 
 import java.lang.annotation.Annotation;
 import java.lang.invoke.MethodHandle;
@@ -68,6 +75,21 @@ final class ClassModel {
         int index;
         /** The builder method that sets this property, when the class is built that way. */
         Method builderMethod;
+        /** {@code @JsonSecret(keepLast)}. */
+        int keepLast;
+        /** The text of {@code @JsonDefault}, its parsed form, and whether it also replaces null. */
+        String defaultText;
+        JsonValue defaultJson;
+        boolean defaultOnNull;
+        /** The default bound to the declared type, made on first use, for {@code NON_DEFAULT}. */
+        volatile Object defaultObject = UNSET;
+        /** Set for {@code @JsonUnwrapped}: the nested members are written into the enclosing object. */
+        boolean unwrapped;
+        String unwrapPrefix = "";
+        String unwrapSuffix = "";
+        /** Bean Validation annotations found on any of the members, and those enforced. */
+        final Set<Annotation> validation = new java.util.LinkedHashSet<>();
+        List<Constraint> constraints = List.of();
 
         Property(String javaName) {
             this.javaName = javaName;
@@ -75,8 +97,32 @@ final class ClassModel {
 
         void annotate(AnnotatedElement element) {
             Foreign.property(this, element);
+            for (Annotation annotation : element.getDeclaredAnnotations()) {
+                if (Constraint.isConstraint(annotation)) {
+                    validation.add(annotation);
+                }
+            }
             if (element.isAnnotationPresent(JsonIgnore.class)) {
                 ignored = true;
+            }
+            JsonDefault fallback = element.getAnnotation(JsonDefault.class);
+            if (fallback != null) {
+                if (defaultText != null && !defaultText.equals(fallback.value())) {
+                    throw new JsonBindException("conflicting @JsonDefault values for property '" + javaName + "'");
+                }
+                defaultText = fallback.value();
+                defaultOnNull |= fallback.onNull();
+            }
+            JsonUnwrapped unwrap = element.getAnnotation(JsonUnwrapped.class);
+            if (unwrap != null) {
+                unwrap(unwrap.prefix(), unwrap.suffix());
+            }
+            JsonSecret secretAnnotation = element.getAnnotation(JsonSecret.class);
+            if (secretAnnotation != null) {
+                if (secretAnnotation.keepLast() < 0) {
+                    throw new JsonBindException("@JsonSecret(keepLast) of '" + javaName + "' is negative");
+                }
+                keepLast = Math.max(keepLast, secretAnnotation.keepLast());
             }
             JsonProperty property = element.getAnnotation(JsonProperty.class);
             if (property != null) {
@@ -102,6 +148,15 @@ final class ClassModel {
             if (element.isAnnotationPresent(JsonInclude.class)) {
                 include = element.getAnnotation(JsonInclude.class).value();
             }
+        }
+
+        void unwrap(String prefix, String suffix) {
+            if (unwrapped && (!unwrapPrefix.equals(prefix) || !unwrapSuffix.equals(suffix))) {
+                throw new JsonBindException("conflicting @JsonUnwrapped settings for property '" + javaName + "'");
+            }
+            unwrapped = true;
+            unwrapPrefix = prefix;
+            unwrapSuffix = suffix;
         }
 
         boolean serialized() {
@@ -162,10 +217,20 @@ final class ClassModel {
         }
     }
 
+    /** Marks a {@link Property#defaultObject} not made yet: null is a valid default. */
+    static final Object UNSET = new Object();
+
     final Class<?> type;
     final List<Property> properties;
     /** The properties that are written, in order. */
     final List<Property> written;
+    /** Read properties with a {@code @JsonDefault}, and those with constraints to enforce. */
+    final List<Property> defaulted;
+    final List<Property> checked;
+    /** A member name of an unwrapped object, as it appears in this one, to the property holding it. */
+    final Map<String, Property> unwrappedInput = new HashMap<>();
+    /** The properties whose members are written into this object. */
+    final List<Property> unwrapped = new ArrayList<>();
     /** The parameter types of {@link #creator}, or null without one. */
     final Class<?>[] creatorParameterTypes;
     final Map<String, Property> byInputName = new HashMap<>();
@@ -186,6 +251,11 @@ final class ClassModel {
     boolean delegatingCreator;
 
     ClassModel(Class<?> type, BindConfig config) {
+        this(type, config, new HashSet<>());
+    }
+
+    /** {@code unwrapping}: the classes whose models are being built for {@code @JsonUnwrapped}, to stop cycles. */
+    private ClassModel(Class<?> type, BindConfig config, Set<Class<?>> unwrapping) {
         this.type = type;
         Class<?> mixin = config.mixins.get(type);
         Map<String, Property> raw = new LinkedHashMap<>();
@@ -248,16 +318,159 @@ final class ClassModel {
         JsonNaming naming = type.getAnnotation(JsonNaming.class);
         name(naming != null ? naming.value() : foreignNaming != null ? foreignNaming : config.naming,
                 classIgnored, readOnly, writeOnly);
+        unwrap(config, unwrapping);
 
         // Everything is decided by now: keep the answers the binder asks for on every instance.
         List<Property> serialized = new ArrayList<>();
+        List<Property> withDefaults = new ArrayList<>();
+        List<Property> withConstraints = new ArrayList<>();
         for (Property property : properties) {
             if (property.serialized()) {
                 serialized.add(property);
             }
+            if (property.ignored) {
+                continue;
+            }
+            if (property.defaultText != null) {
+                parseDefault(property);
+                if (property.deserialized()) {
+                    withDefaults.add(property);
+                }
+            }
+            if (config.checkConstraints && !property.validation.isEmpty() && property.type != null) {
+                property.constraints = List.copyOf(Constraint.compile(property.validation, property.type,
+                        "'" + property.javaName + "' in " + type.getName()));
+                if (!property.constraints.isEmpty() && property.deserialized()) {
+                    withConstraints.add(property);
+                }
+            }
         }
-        this.written = List.copyOf(serialized);
+        this.written = List.copyOf(order(serialized));
+        this.defaulted = List.copyOf(withDefaults);
+        this.checked = List.copyOf(withConstraints);
         this.creatorParameterTypes = creator == null ? null : creator.getParameterTypes();
+    }
+
+    /** Parses a {@code @JsonDefault} with the strict grammar; binding it is checked by the binder. */
+    private void parseDefault(Property property) {
+        String where = "'" + property.javaName + "' in " + type.getName();
+        if (property.required) {
+            throw new JsonBindException("property " + where + " is required, so its @JsonDefault would never apply");
+        }
+        if (property.extras || property.unwrapped) {
+            throw new JsonBindException("@JsonDefault cannot be used on " + where);
+        }
+        try (JsonReader in = JsonReader.of(property.defaultText, ReadOptions.defaults())) {
+            JsonValue value = in.readValue();
+            in.expectEnd();
+            property.defaultJson = value;
+        } catch (JsonException e) {
+            throw new JsonBindException("@JsonDefault of " + where + " is not valid JSON: " + e.getMessage(), e,
+                    null);
+        }
+    }
+
+    /**
+     * The written properties in the order of {@code @JsonOrder}, or of Jackson's
+     * {@code @JsonPropertyOrder}: those named first, then the rest as declared (or alphabetically).
+     */
+    private List<Property> order(List<Property> serialized) {
+        String[] names = null;
+        boolean alphabetic = false;
+        boolean own = false;
+        for (Class<?> current = type; current != null && !Binder.isPlatformClass(current);
+                current = current.getSuperclass()) {
+            JsonOrder order = current.getAnnotation(JsonOrder.class);
+            if (order != null) {
+                names = order.value();
+                own = true;
+                break;
+            }
+            Annotation jackson = Foreign.jackson(current, "JsonPropertyOrder");
+            if (jackson != null) {
+                names = (String[]) Foreign.value(jackson, "value");
+                alphabetic = Boolean.TRUE.equals(Foreign.value(jackson, "alphabetic"));
+                break;
+            }
+        }
+        if (names == null) {
+            return serialized;
+        }
+        List<Property> result = new ArrayList<>(serialized.size());
+        for (String name : names) {
+            Property found = null;
+            for (Property property : properties) {
+                if (name.equals(property.jsonName) || name.equals(property.javaName)) {
+                    found = property;
+                    break;
+                }
+            }
+            if (found == null && own) {
+                throw new JsonBindException("@JsonOrder names '" + name + "', which is not a property of "
+                        + type.getName());
+            }
+            if (found != null && serialized.contains(found) && !result.contains(found)) {
+                result.add(found);
+            }
+        }
+        List<Property> rest = new ArrayList<>(serialized);
+        rest.removeAll(result);
+        if (alphabetic) {
+            rest.sort(java.util.Comparator.comparing((Property property) -> property.jsonName));
+        }
+        result.addAll(rest);
+        return result;
+    }
+
+    /**
+     * Works out the names of {@code @JsonUnwrapped} members, as they appear in this object. Every
+     * clash with this class, or between two unwrapped objects, is an error now, not a surprise later.
+     */
+    private void unwrap(BindConfig config, Set<Class<?>> unwrapping) {
+        unwrapping.add(type);
+        for (Property property : properties) {
+            if (!property.unwrapped || property.ignored) {
+                continue;
+            }
+            String where = "@JsonUnwrapped '" + property.javaName + "' in " + type.getName();
+            Class<?> raw = property.type == null ? Object.class : Types.raw(property.type);
+            boolean plain = !raw.isInterface() && !Modifier.isAbstract(raw.getModifiers()) && !raw.isEnum()
+                    && !raw.isArray() && !raw.isPrimitive() && !Binder.isPlatformClass(raw)
+                    && !JsonValue.class.isAssignableFrom(raw) && !Hierarchy.isBase(raw)
+                    && !config.adapters.containsKey(raw);
+            if (!plain) {
+                throw new JsonBindException(where + " must be a plain class or record");
+            }
+            if (property.secret || property.asValue || property.extras) {
+                throw new JsonBindException(where + " cannot also be secret, a value or extras");
+            }
+            if (unwrapping.contains(raw)) {
+                throw new JsonBindException(where + " unwraps a class that contains it");
+            }
+            ClassModel nested = new ClassModel(raw, config, new HashSet<>(unwrapping));
+            if (nested.asValue != null || nested.delegatingCreator || nested.extras != null) {
+                throw new JsonBindException(where + " must be an object with its own members");
+            }
+            unwrapped.add(property);
+            if (property.serialized()) {
+                for (String name : nested.outputNames) {
+                    if (!outputNames.add(property.unwrapPrefix + name + property.unwrapSuffix)) {
+                        throw new JsonBindException(where + " writes a member that is already written as '"
+                                + property.unwrapPrefix + name + property.unwrapSuffix + "'");
+                    }
+                }
+            }
+            if (property.deserialized()) {
+                Set<String> inputs = new HashSet<>(nested.byInputName.keySet());
+                inputs.addAll(nested.unwrappedInput.keySet());
+                for (String name : inputs) {
+                    String outer = property.unwrapPrefix + name + property.unwrapSuffix;
+                    if (byInputName.containsKey(outer) || unwrappedInput.put(outer, property) != null) {
+                        throw new JsonBindException(where + " reads a member that is already read as '" + outer + "'");
+                    }
+                }
+            }
+        }
     }
 
     private static void refuseUnsupported(Class<?> type) {
@@ -361,6 +574,7 @@ final class ClassModel {
         return method.isAnnotationPresent(JsonProperty.class) || method.isAnnotationPresent(JsonIgnore.class)
                 || method.isAnnotationPresent(JsonSecret.class) || method.isAnnotationPresent(JsonAsValue.class)
                 || method.isAnnotationPresent(JsonFormat.class) || method.isAnnotationPresent(JsonInclude.class)
+                || method.isAnnotationPresent(JsonDefault.class) || method.isAnnotationPresent(JsonUnwrapped.class)
                 || Foreign.present(method);
     }
 
@@ -685,6 +899,10 @@ final class ClassModel {
                     throw new JsonBindException("@JsonExtras must be a Map in " + type.getName());
                 }
                 extras = property;
+                continue;
+            }
+            if (property.unwrapped) {
+                // Its own name never appears: unwrap() registers the names of its members.
                 continue;
             }
             if (property.serialized() && !outputNames.add(property.jsonName)) {

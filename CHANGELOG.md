@@ -8,6 +8,22 @@ The latest version is the one on [Maven Central](https://central.sonatype.com/ar
 
 ## Unreleased
 
+### Added
+- **`@JsonDefault`**: the value of a member the input leaves out, written as JSON (`@JsonDefault("20")`). Gives records
+  and constructors defaults; optionally also replaces `null`. Checked when the class is first used; shown in schemas.
+- **`Inclusion.NON_DEFAULT`**: leaves out values that reading would give back anyway (equal to their `@JsonDefault`,
+  or empty, or `0`/`false` in a primitive). Jackson's `@JsonInclude(NON_DEFAULT)` now maps to it instead of failing.
+- **`checkConstraints()`** (`json77.check-constraints`): enforces Bean Validation's `@NotNull`, `@NotEmpty`,
+  `@NotBlank`, `@Size`, `@Min`, `@Max`, `@DecimalMin`, `@DecimalMax`, `@Positive`, `@Negative` (and `OrZero`) and
+  `@Pattern` while reading, before the constructor runs, without depending on the validation API. Off by default.
+  Schemas from `schemaFor` then include the bounds.
+- **`@JsonSecret(keepLast = 4)`** writes `******1234`; values shorter than twice that are masked entirely.
+- **`Redactor.forType(type)`** and `Json77.secretNames(type)`: mask a type's `@JsonSecret` members in logged JSON.
+- **`@JsonOrder`**, and Jackson's `@JsonPropertyOrder` is now honoured.
+- **`@JsonUnwrapped`**, with prefix and suffix. Jackson's `@JsonUnwrapped` is now honoured instead of refused. Name
+  clashes and cycles are errors when the class is first used.
+- **`caseInsensitiveEnums()`** (`json77.case-insensitive-enums`): enum values are accepted in any letter case.
+
 ### Changed
 - **Faster.** Writing objects is about 20-30% faster, reading them about 10-15% faster, and a small document takes
   40% less time to read. Parsed trees take less memory: objects of up to 16 members no longer use a hash map.

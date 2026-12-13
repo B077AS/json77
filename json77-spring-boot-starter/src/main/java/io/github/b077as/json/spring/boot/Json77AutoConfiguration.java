@@ -63,6 +63,12 @@ public class Json77AutoConfiguration {
         if (properties.isLongsAsStrings()) {
             builder.longsAsStrings();
         }
+        if (properties.isCaseInsensitiveEnums()) {
+            builder.caseInsensitiveEnums();
+        }
+        if (properties.isCheckConstraints()) {
+            builder.checkConstraints();
+        }
         ClassLoader loader = getClass().getClassLoader();
         if (ClassUtils.isPresent("org.springframework.http.ProblemDetail", loader)) {
             builder.mixin(ClassUtils.resolveClassName("org.springframework.http.ProblemDetail", loader),

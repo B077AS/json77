@@ -104,10 +104,11 @@ The annotations on your classes keep working, without either library having to b
 
 | Honoured | |
 |---|---|
-| Jackson | `@JsonProperty`, `@JsonIgnore`, `@JsonIgnoreProperties`, `@JsonIgnoreType`, `@JsonBackReference`, `@JsonAlias`, `@JsonInclude`, `@JsonFormat`, `@JsonValue`, `@JsonCreator`, `@JsonAnySetter`, `@JsonNaming`, `@JsonTypeInfo` (names only), `@JsonSubTypes`, `@JsonTypeName`, `@JsonEnumDefaultValue` |
+| Jackson | `@JsonProperty`, `@JsonIgnore`, `@JsonIgnoreProperties`, `@JsonIgnoreType`, `@JsonBackReference`, `@JsonAlias`, `@JsonInclude`, `@JsonFormat`, `@JsonValue`, `@JsonCreator`, `@JsonAnySetter`, `@JsonNaming`, `@JsonTypeInfo` (names only), `@JsonSubTypes`, `@JsonTypeName`, `@JsonEnumDefaultValue`, `@JsonUnwrapped`, `@JsonPropertyOrder` |
 | Gson | `@SerializedName`, and `@Expose` with `gsonExposeOnly()` |
+| Bean Validation | `@NotNull`, `@NotEmpty`, `@NotBlank`, `@Size`, `@Min`, `@Max`, `@DecimalMin`, `@DecimalMax`, `@Positive`, `@Negative` (and the `OrZero` forms), `@Pattern`, with `checkConstraints()` (see [Defaults and constraints](#defaults-and-constraints)) |
 
-An annotation that changes what is exposed and that json77 cannot honour (`@JsonView`, `@JsonFilter`, `@JsonUnwrapped`, `@JsonSerialize`, `@JsonDeserialize`, `@JsonIdentityInfo`, Gson's `@JsonAdapter`, class-name typing...) is an error. It is never silently skipped.
+An annotation that changes what is exposed and that json77 cannot honour (`@JsonView`, `@JsonFilter`, `@JsonSerialize`, `@JsonDeserialize`, `@JsonIdentityInfo`, Gson's `@JsonAdapter`, class-name typing...) is an error. It is never silently skipped.
 
 Jackson also writes getters that have no field, such as `isExpired()`. Turn that on with `includeGetters()`.
 
@@ -117,7 +118,7 @@ Records work as they are. So do Lombok's `@Data`, `@Value`, `@Builder`, `@SuperB
 
 - The JSON name is the **field** name. For `boolean isAdmin` that is `"isAdmin"`, where Jackson writes `"admin"`.
 - Constructor binding (`@Value`, `@AllArgsConstructor`) needs the `-parameters` compiler flag. Spring Boot's Maven parent and Gradle plugin set it for you. Builders and no-argument constructors do not need it.
-- A primitive record component missing from the input becomes `0` or `false`. Use `failOnMissing()` or `@JsonProperty(required = true)` to reject it instead.
+- A primitive record component missing from the input becomes `0` or `false`. Give it a `@JsonDefault`, or use `failOnMissing()` or `@JsonProperty(required = true)` to reject it instead.
 - `failOnMissing()` does not apply to classes built through a builder; their defaults do.
 
 ## Configure
@@ -136,7 +137,7 @@ Json77 json = Json77.builder()
         .build();
 ```
 
-Other switches: `syntax(Syntax.JSONC | Syntax.JSON5)`, `duplicateKeys(...)`, `dates(DateStyle.EPOCH_MILLIS)`, `timeZone(...)`, `failOnMissing()`, `coerceScalars()`, `longsAsStrings()`, `unknownEnumAsNull()`, `sortKeys()`, `htmlSafe()`, `mixin(Target.class, Mixin.class)`.
+Other switches: `syntax(Syntax.JSONC | Syntax.JSON5)`, `duplicateKeys(...)`, `dates(DateStyle.EPOCH_MILLIS)`, `timeZone(...)`, `failOnMissing()`, `coerceScalars()`, `longsAsStrings()`, `unknownEnumAsNull()`, `caseInsensitiveEnums()`, `checkConstraints()`, `sortKeys()`, `htmlSafe()`, `mixin(Target.class, Mixin.class)`.
 
 Lenient dates never guess day/month order: `03/04/2026` is rejected. Use `@JsonFormat` for such formats.
 
@@ -146,15 +147,34 @@ Lenient dates never guess day/month order: `03/04/2026` is rejected. Use `@JsonF
 |---|---|
 | `@JsonProperty` | name, aliases, required, read-only / write-only; on methods: computed property or setter |
 | `@JsonIgnore` | never read and never written, under any name |
-| `@JsonSecret` | read normally, written as `******` |
+| `@JsonSecret` | read normally, written as `******`; `keepLast = 4` writes `******1234` |
+| `@JsonDefault` | value for a member the input leaves out, as JSON: `@JsonDefault("20")`, `@JsonDefault("[]")` |
 | `@JsonFormat` | date pattern, zone, epoch style, number as string |
 | `@JsonInclude` | skip null or empty values |
 | `@JsonCreator` | which constructor or factory to use |
 | `@JsonAsValue` | represent an object as one value (`UserId` as a string) |
 | `@JsonExtras` | collect unknown members in a map |
 | `@JsonStrict` | reject unknown members for this class |
+| `@JsonOrder` | the order properties are written in |
+| `@JsonUnwrapped` | write a nested object's members into this one, optionally with a prefix |
 | `@JsonNaming` | naming strategy for this class |
 | `@JsonSubTypes`, `@JsonDiscriminator`, `@JsonTypeName` | polymorphism |
+
+### Defaults and constraints
+
+```java
+record Signup(@NotBlank @Size(max = 32) String user,
+              @Min(13) int age,
+              @JsonDefault("\"en\"") String locale) {}
+
+Json77 json = Json77.builder().checkConstraints().build();
+json.read("{\"user\":\"ann\",\"age\":30}", Signup.class);   // locale is "en"
+json.read("{\"user\":\" \",\"age\":30}", Signup.class);     // JsonBindException: must not be blank at $.user
+```
+
+- `@JsonDefault` is JSON text, checked when json77 first meets the class. Every read gets its own copy. With `include(Inclusion.NON_DEFAULT)`, values equal to their default are left out of the output.
+- `checkConstraints()` enforces the Bean Validation annotations above on fields, record components and creator parameters, **before** the constructor runs, without the validation API. Messages give the path, never the value. `@Pattern` runs under a step budget.
+- It is off by default: a class may carry constraints meant for a later step, such as a `@NotNull` field the server fills in. Constraints of other validation groups, and others such as `@Email`, are left to Bean Validation.
 
 ## Polymorphism
 
@@ -220,6 +240,7 @@ schema.validate(document);                            // list of violations
 Json.mapper().schemaFor(User.class);                  // schema from your types
 
 Redactor.defaults().redact(body);                     // mask secrets before logging
+Redactor.forType(Login.class).redact(body);           // ...and the @JsonSecret members of Login
 JsonInspector.inspect(payload);                       // duplicate keys, unsafe numbers, hidden characters
 Json.canonical(document);                             // RFC 8785, for signing and hashing
 CsvJson.toCsv(rows);                                  // with spreadsheet formula protection
@@ -243,6 +264,8 @@ json77.lenient-dates=true
 json77.fail-on-unknown=true
 json77.include=non_null
 json77.include-getters=true
+json77.check-constraints=true
+json77.case-insensitive-enums=true
 json77.limits.max-depth=64
 json77.limits.max-document-length=1000000
 # json77.enabled=false     goes back to Jackson

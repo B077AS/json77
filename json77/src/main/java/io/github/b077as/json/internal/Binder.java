@@ -113,10 +113,101 @@ public final class Binder {
             model = new ClassModel(type, config);
             ClassModel raced = models.putIfAbsent(type, model);
             if (raced != null) {
-                model = raced;
+                return raced;
+            }
+            // Bind every @JsonDefault now, so that one that does not fit fails on first use of the
+            // class. Published first: a default may hold an object of this same class.
+            try {
+                for (ClassModel.Property property : model.properties) {
+                    if (property.defaultJson != null && !property.ignored) {
+                        defaultObject(property, type);
+                    }
+                }
+            } catch (RuntimeException e) {
+                models.remove(type, model);
+                throw e;
             }
         }
         return model;
+    }
+
+    /** A {@code @JsonDefault} bound to the declared type of its property, made once. */
+    private Object defaultObject(ClassModel.Property property, Class<?> owner) {
+        Object value = property.defaultObject;
+        if (value == ClassModel.UNSET) {
+            try {
+                Reading reading = new Reading();
+                reading.path.add(property.jsonName);
+                reading.defaults = 1;
+                value = read(property.defaultJson, property.type, property.format, reading);
+                if (value == null && Types.raw(property.type).isPrimitive()) {
+                    throw reading.fail("null cannot be read as " + Types.raw(property.type).getName());
+                }
+            } catch (JsonException e) {
+                throw new JsonBindException("@JsonDefault of '" + property.javaName + "' in " + owner.getName()
+                        + " does not fit the property: " + e.getMessage(), e, null);
+            }
+            property.defaultObject = value;
+        }
+        return value;
+    }
+
+    /** See {@code Json77.secretNames}. */
+    public Set<String> secretNames(Type type) {
+        Set<String> names = new LinkedHashSet<>();
+        secretNames(type, "", "", names, new HashSet<>());
+        return names;
+    }
+
+    private void secretNames(Type type, String prefix, String suffix, Set<String> names, Set<String> seen) {
+        Class<?> raw = Types.raw(type);
+        if (raw.isArray()) {
+            secretNames(type instanceof java.lang.reflect.GenericArrayType generic ? generic.getGenericComponentType()
+                    : raw.getComponentType(), "", "", names, seen);
+            return;
+        }
+        if (raw == Optional.class || raw == AtomicReference.class) {
+            secretNames(Types.argumentsOf(type, raw)[0], "", "", names, seen);
+            return;
+        }
+        if (raw == Iterable.class || Collection.class.isAssignableFrom(raw)) {
+            secretNames(argumentsOf(type, Iterable.class)[0], "", "", names, seen);
+            return;
+        }
+        if (Map.class.isAssignableFrom(raw)) {
+            secretNames(argumentsOf(type, Map.class)[1], "", "", names, seen);
+            return;
+        }
+        if (raw.isPrimitive() || raw.isEnum() || isPlatformClass(raw) || JsonValue.class.isAssignableFrom(raw)
+                || config.adapters.containsKey(raw) || !seen.add(raw.getName() + '\0' + prefix + '\0' + suffix)) {
+            return;
+        }
+        if (Hierarchy.isBase(raw)) {
+            for (Class<?> variant : variants.computeIfAbsent(raw, Hierarchy::variants).values()) {
+                if (variant != raw) {
+                    secretNames(variant, prefix, suffix, names, seen);
+                }
+            }
+        }
+        if (raw.isInterface() || Modifier.isAbstract(raw.getModifiers())) {
+            return;
+        }
+        for (ClassModel.Property property : model(raw).properties) {
+            if (property.ignored || property.type == null) {
+                continue;
+            }
+            if (property.secret) {
+                names.add(prefix + property.jsonName + suffix);
+                for (String alias : property.aliases) {
+                    names.add(prefix + alias + suffix);
+                }
+            } else if (property.unwrapped) {
+                secretNames(property.type, prefix + property.unwrapPrefix, property.unwrapSuffix + suffix, names,
+                        seen);
+            } else {
+                secretNames(property.type, "", "", names, seen);
+            }
+        }
     }
 
     private Type[] argumentsOf(Type type, Class<?> target) {
@@ -543,29 +634,24 @@ public final class Binder {
                 out.name(tag).value(membership.name());
             } else {
                 // The class has a property of that name: it must agree with the subtype name.
+                ClassModel.Property own = null;
                 for (ClassModel.Property property : model.properties) {
-                    if (property.serialized() && property.jsonName.equals(tag)
-                            && !membership.name().equals(String.valueOf(property.read(value)))) {
-                        throw new JsonBindException("property '" + property.jsonName + "' of "
-                                + value.getClass().getName() + " clashes with the type discriminator "
-                                + "(rename it or use @JsonDiscriminator)");
+                    if (property.serialized() && !property.unwrapped && property.jsonName.equals(tag)) {
+                        own = property;
                     }
+                }
+                if (own == null) {
+                    throw new JsonBindException("an unwrapped member of " + value.getClass().getName()
+                            + " clashes with the type discriminator (rename it or use @JsonDiscriminator)");
+                }
+                if (!membership.name().equals(String.valueOf(own.read(value)))) {
+                    throw new JsonBindException("property '" + own.jsonName + "' of "
+                            + value.getClass().getName() + " clashes with the type discriminator "
+                            + "(rename it or use @JsonDiscriminator)");
                 }
             }
         }
-        for (ClassModel.Property property : model.written) {
-            Object member = property.read(value);
-            Inclusion include = property.include != null ? property.include : model.include;
-            if (excluded(member, include)) {
-                continue;
-            }
-            out.name(property.jsonName);
-            if (property.secret) {
-                out.value(member == null ? null : MASK);
-            } else {
-                write(member, property.format, writing);
-            }
-        }
+        writeProperties(value, model, null, null, writing);
         if (model.extras != null && model.extras.read(value) instanceof Map<?, ?> extras) {
             for (Map.Entry<?, ?> entry : extras.entrySet()) {
                 String name = String.valueOf(entry.getKey());
@@ -582,24 +668,86 @@ public final class Binder {
         writing.exit(value);
     }
 
-    private static boolean excluded(Object value, Inclusion include) {
-        if (include == Inclusion.ALWAYS) {
-            return false;
+    /**
+     * Writes the members of {@code value}; with a prefix or suffix (either may be null), as the
+     * members of an unwrapped object.
+     */
+    private void writeProperties(Object value, ClassModel model, String prefix, String suffix, Writing writing) {
+        JsonWriter out = writing.out;
+        for (ClassModel.Property property : model.written) {
+            Object member = property.read(value);
+            if (property.unwrapped) {
+                if (member != null) {
+                    writing.enter(member);
+                    writeProperties(member, model(Types.raw(property.type)),
+                            prefix == null ? property.unwrapPrefix : prefix + property.unwrapPrefix,
+                            suffix == null ? property.unwrapSuffix : property.unwrapSuffix + suffix, writing);
+                    writing.exit(member);
+                }
+                continue;
+            }
+            Inclusion include = property.include != null ? property.include : model.include;
+            if (include != Inclusion.ALWAYS && excluded(member, include, property, model.type)) {
+                continue;
+            }
+            out.name(prefix == null ? property.jsonName : prefix + property.jsonName + suffix);
+            if (property.secret) {
+                out.value(mask(member, property.keepLast));
+            } else {
+                write(member, property.format, writing);
+            }
+        }
+    }
+
+    /** The mask, ending with the last {@code keepLast} characters of a string or number that is long enough. */
+    private static String mask(Object value, int keepLast) {
+        if (value == null) {
+            return null;
+        }
+        if (keepLast > 0 && (value instanceof CharSequence || value instanceof Number)) {
+            String text = value.toString();
+            if (text.codePointCount(0, text.length()) >= 2 * keepLast) {
+                return MASK + text.substring(text.offsetByCodePoints(text.length(), -keepLast));
+            }
+        }
+        return MASK;
+    }
+
+    private boolean excluded(Object value, Inclusion include, ClassModel.Property property, Class<?> owner) {
+        if (include == Inclusion.NON_DEFAULT && property.defaultJson != null) {
+            return java.util.Objects.deepEquals(value, defaultObject(property, owner));
         }
         if (value == null || value instanceof Optional<?> o && o.isEmpty()
                 || value instanceof OptionalInt i && i.isEmpty() || value instanceof OptionalLong l && l.isEmpty()
                 || value instanceof OptionalDouble d && d.isEmpty() || value == JsonNull.INSTANCE) {
             return true;
         }
-        return include == Inclusion.NON_EMPTY && (value instanceof CharSequence s && s.length() == 0
+        if (include == Inclusion.NON_NULL) {
+            return false;
+        }
+        if (value instanceof CharSequence s && s.length() == 0
                 || value instanceof Collection<?> c && c.isEmpty() || value instanceof Map<?, ?> m && m.isEmpty()
-                || value.getClass().isArray() && Array.getLength(value) == 0);
+                || value.getClass().isArray() && Array.getLength(value) == 0) {
+            return true;
+        }
+        // NON_DEFAULT: a primitive property left out reads back as 0 or false.
+        return include == Inclusion.NON_DEFAULT && property.type instanceof Class<?> declared
+                && declared.isPrimitive() && (value instanceof Boolean b && !b
+                        || value instanceof Character c && c == '\0'
+                        || value instanceof Number n && n.doubleValue() == 0 && !negativeZero(n));
+    }
+
+    private static boolean negativeZero(Number number) {
+        return (number instanceof Double || number instanceof Float)
+                && 1 / number.doubleValue() == Double.NEGATIVE_INFINITY;
     }
 
     // ================================================================== reading
 
     private static final class Reading {
         final ArrayList<Object> path = new ArrayList<>();
+        /** How many @JsonDefault values are being bound inside one another. */
+        int defaults;
 
         String location() {
             StringBuilder out = new StringBuilder("$");
@@ -1237,10 +1385,29 @@ public final class Binder {
         Method creator;
         /** Jackson's {@code @JsonEnumDefaultValue}. */
         Enum<?> fallback;
+        /** The names in lower case, when the mapper accepts any case; null otherwise. */
+        Map<String, Enum<?>> folded;
     }
 
     private EnumModel enumModel(Class<?> type) {
-        return enums.computeIfAbsent(type, Binder::buildEnum);
+        EnumModel known = enums.get(type);
+        if (known != null) {
+            return known;
+        }
+        return enums.computeIfAbsent(type, t -> {
+            EnumModel model = buildEnum(t);
+            if (config.caseInsensitiveEnums) {
+                model.folded = new HashMap<>();
+                for (Map.Entry<String, Enum<?>> entry : model.constants.entrySet()) {
+                    Enum<?> previous = model.folded.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+                    if (previous != null && previous != entry.getValue()) {
+                        throw new JsonBindException("two constants of " + t.getName()
+                                + " differ only in letter case, so they cannot be read in any case");
+                    }
+                }
+            }
+            return model;
+        });
     }
 
     private static EnumModel buildEnum(Class<?> type) {
@@ -1306,7 +1473,11 @@ public final class Binder {
         if (json.kind() != JsonValue.Kind.STRING && json.kind() != JsonValue.Kind.NUMBER) {
             throw reading.fail("expected an enum name but found " + kind(json));
         }
-        Enum<?> constant = model.constants.get(scalarText(json));
+        String text = scalarText(json);
+        Enum<?> constant = model.constants.get(text);
+        if (constant == null && model.folded != null) {
+            constant = model.folded.get(text.toLowerCase(Locale.ROOT));
+        }
         if (constant == null && model.fallback != null) {
             return model.fallback;
         }
@@ -1460,9 +1631,23 @@ public final class Binder {
         boolean[] present = new boolean[values.length];
         Map<String, Object> extras = model.extras == null ? Map.of() : new LinkedHashMap<>();
         Type[] declared = null;
+        // The members of each unwrapped object, under their own names, by property position.
+        JsonObject[] nested = null;
         for (Map.Entry<String, JsonValue> entry : object) {
             String name = entry.getKey();
             ClassModel.Property property = model.byInputName.get(name);
+            if (property == null && !model.unwrappedInput.isEmpty()
+                    && (property = model.unwrappedInput.get(name)) != null) {
+                if (nested == null) {
+                    nested = new JsonObject[values.length];
+                }
+                if (nested[property.index] == null) {
+                    nested[property.index] = new JsonObject();
+                }
+                nested[property.index].put(name.substring(property.unwrapPrefix.length(),
+                        name.length() - property.unwrapSuffix.length()), entry.getValue());
+                continue;
+            }
             if (property == null) {
                 if (membership != null && name.equals(membership.tagging().property())) {
                     if (!(entry.getValue() instanceof JsonString tag) || !membership.names().contains(tag.value())) {
@@ -1493,14 +1678,70 @@ public final class Binder {
             if (declared == null) {
                 declared = propertyTypes(type, model, variables);
             }
-            values[property.index] = read(entry.getValue(), declared[property.index], property.format, reading);
+            JsonValue value = entry.getValue();
+            if (property.defaultOnNull && value.isNull()) {
+                enterDefault(reading);
+                values[property.index] = read(property.defaultJson, declared[property.index], property.format,
+                        reading);
+                reading.defaults--;
+            } else {
+                values[property.index] = read(value, declared[property.index], property.format, reading);
+            }
             present[property.index] = true;
             reading.path.remove(reading.path.size() - 1);
+        }
+
+        if (nested != null) {
+            if (declared == null) {
+                declared = propertyTypes(type, model, variables);
+            }
+            for (ClassModel.Property property : model.unwrapped) {
+                if (nested[property.index] != null) {
+                    values[property.index] = read(nested[property.index], declared[property.index], null, reading);
+                    present[property.index] = true;
+                }
+            }
+        }
+        if (!model.defaulted.isEmpty()) {
+            for (ClassModel.Property property : model.defaulted) {
+                if (!present[property.index]) {
+                    if (declared == null) {
+                        declared = propertyTypes(type, model, variables);
+                    }
+                    reading.path.add(property.jsonName);
+                    enterDefault(reading);
+                    values[property.index] = read(property.defaultJson, declared[property.index], property.format,
+                            reading);
+                    reading.defaults--;
+                    present[property.index] = true;
+                    reading.path.remove(reading.path.size() - 1);
+                }
+            }
         }
 
         for (ClassModel.Property property : model.properties) {
             if (property.required && property.deserialized() && values[property.index] == null) {
                 throw reading.fail("missing required member '" + property.jsonName + "'");
+            }
+        }
+        // Constraints are checked before the object is built. A member that is absent from the input
+        // and not passed to a creator keeps what the class gives it, so that is checked afterwards.
+        List<ClassModel.Property> afterwards = null;
+        if (!model.checked.isEmpty()) {
+            for (ClassModel.Property property : model.checked) {
+                Object value;
+                if (present[property.index]) {
+                    value = values[property.index];
+                } else if (property.creatorIndex >= 0 && model.creator != null) {
+                    value = defaultValue(model.creatorParameterTypes[property.creatorIndex]);
+                } else {
+                    if (afterwards == null) {
+                        afterwards = new ArrayList<>();
+                    }
+                    afterwards.add(property);
+                    continue;
+                }
+                check(property, value, reading);
             }
         }
 
@@ -1556,6 +1797,32 @@ public final class Binder {
                 existing.putAll(extras);
             }
         }
+        if (afterwards != null) {
+            for (ClassModel.Property property : afterwards) {
+                if (property.field != null || property.getter != null) {
+                    check(property, property.read(instance), reading);
+                }
+            }
+        }
         return instance;
+    }
+
+    /** Bounds @JsonDefault values that contain one another, such as a node whose default holds a node. */
+    private static void enterDefault(Reading reading) {
+        if (++reading.defaults > MAX_DEFAULT_NESTING) {
+            throw reading.fail("@JsonDefault values nest more than " + MAX_DEFAULT_NESTING + " deep");
+        }
+    }
+
+    private static final int MAX_DEFAULT_NESTING = 32;
+
+    private static void check(ClassModel.Property property, Object value, Reading reading) {
+        for (Constraint constraint : property.constraints) {
+            String violation = constraint.violation(value);
+            if (violation != null) {
+                reading.path.add(property.jsonName);
+                throw reading.fail(violation);
+            }
+        }
     }
 }

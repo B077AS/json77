@@ -66,4 +66,13 @@ class AutoConfigurationTest {
                     assertThat(json.readOptions().limits().maxDepth()).isEqualTo(3);
                 });
     }
+
+    enum Level { LOW, HIGH }
+
+    @Test
+    void newReadingSwitchesAreProperties() {
+        runner.withPropertyValues("json77.case-insensitive-enums=true", "json77.include=non_default")
+                .run(context -> assertThat(context.getBean(Json77.class).read("\"high\"", Level.class))
+                        .isEqualTo(Level.HIGH));
+    }
 }
