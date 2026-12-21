@@ -7,6 +7,7 @@ import io.github.b077as.json.bind.NamingStrategy;
 import io.github.b077as.json.internal.BindConfig;
 import io.github.b077as.json.internal.Binder;
 import io.github.b077as.json.internal.Canonical;
+import io.github.b077as.json.internal.SettingNames;
 import io.github.b077as.json.stream.JsonLexer;
 import io.github.b077as.json.stream.JsonReader;
 import io.github.b077as.json.stream.JsonWriter;
@@ -28,6 +29,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
@@ -162,6 +164,11 @@ public final class Json77 {
 
     public <T> T read(Path file, Class<T> type) {
         return convertTree(parse(file), type);
+    }
+
+    /** For frameworks that hold a {@link Type}. */
+    public Object read(byte[] utf8, Type type) {
+        return binder.read(parse(utf8), type);
     }
 
     /** For frameworks that hold a {@link Type}. */
@@ -597,6 +604,57 @@ public final class Json77 {
         public Builder checkConstraints() {
             config.checkConstraints = true;
             return this;
+        }
+
+        /**
+         * Sets an option from text, for configuration files: the names are those of this builder, with or without
+         * dashes ({@code fail-on-unknown}, {@code failOnUnknown}), plus {@code limits.max-depth} and the like. A flag
+         * set to {@code false} restores the default. Unknown names are refused, so that a typo cannot pass silently.
+         */
+        public Builder set(String name, String value) {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(value, "value");
+            switch (SettingNames.normalize(name)) {
+                case "syntax" -> syntax(SettingNames.constant(name, value, Syntax.values()));
+                case "duplicatekeys" -> duplicateKeys(SettingNames.constant(name, value, DuplicateKeys.values()));
+                case "naming" -> naming(SettingNames.constant(name, value, NamingStrategy.values()));
+                case "datestyle", "dates" -> dates(SettingNames.constant(name, value, DateStyle.values()));
+                case "timezone" -> timeZone(ZoneId.of(value.strip()));
+                case "include" -> include(SettingNames.constant(name, value, Inclusion.values()));
+                case "pretty" -> write = write.withIndent(SettingNames.flag(name, value) ? "  " : WriteOptions.compact().indent());
+                case "sortkeys" -> write = write.withSortKeys(SettingNames.flag(name, value));
+                case "htmlsafe" -> write = write.withHtmlSafe(SettingNames.flag(name, value));
+                case "lenientdates" -> config.lenientDates = SettingNames.flag(name, value);
+                case "failonunknown" -> config.failOnUnknown = SettingNames.flag(name, value);
+                case "failonmissing" -> config.failOnMissing = SettingNames.flag(name, value);
+                case "coercescalars" -> config.coerceScalars = SettingNames.flag(name, value);
+                case "longsasstrings" -> config.longsAsStrings = SettingNames.flag(name, value);
+                case "includegetters" -> config.includeGetters = SettingNames.flag(name, value);
+                case "gsonexposeonly" -> config.gsonExposeOnly = SettingNames.flag(name, value);
+                case "unknownenumasnull" -> config.unknownEnumAsNull = SettingNames.flag(name, value);
+                case "caseinsensitiveenums" -> config.caseInsensitiveEnums = SettingNames.flag(name, value);
+                case "checkconstraints" -> config.checkConstraints = SettingNames.flag(name, value);
+                case "limits.maxdepth" -> limits(read.limits().withMaxDepth(count(name, value)));
+                case "limits.maxdocumentlength" -> limits(read.limits().withMaxDocumentLength(SettingNames.number(name, value)));
+                case "limits.maxstringlength" -> limits(read.limits().withMaxStringLength(count(name, value)));
+                case "limits.maxnamelength" -> limits(read.limits().withMaxNameLength(count(name, value)));
+                case "limits.maxnumberlength" -> limits(read.limits().withMaxNumberLength(count(name, value)));
+                case "limits.maxnumberexponent" -> limits(read.limits().withMaxNumberExponent(count(name, value)));
+                case "limits.maxentries" -> limits(read.limits().withMaxEntries(count(name, value)));
+                case "limits.maxvalues" -> limits(read.limits().withMaxValues(SettingNames.number(name, value)));
+                default -> throw new IllegalArgumentException("unknown json setting: " + name);
+            }
+            return this;
+        }
+
+        /** {@link #set} for every entry. */
+        public Builder settings(Map<String, String> settings) {
+            settings.forEach(this::set);
+            return this;
+        }
+
+        private static int count(String name, String value) {
+            return Math.toIntExact(SettingNames.number(name, value));
         }
 
         public <T> Builder adapter(Class<T> type, JsonAdapter<T> adapter) {

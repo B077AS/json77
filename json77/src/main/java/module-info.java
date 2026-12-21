@@ -4,9 +4,11 @@
  */
 module io.github.b077as.json {
     requires static java.sql;
+    requires static transitive java.compiler;   // only the build-time processor package needs it
 
     exports io.github.b077as.json;
     exports io.github.b077as.json.annotation;
+    exports io.github.b077as.json.processor;
     exports io.github.b077as.json.bind;
     exports io.github.b077as.json.stream;
     exports io.github.b077as.json.time;

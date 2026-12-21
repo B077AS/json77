@@ -6,9 +6,16 @@ they do.
 
 The latest version is the one on [Maven Central](https://central.sonatype.com/artifact/io.github.b077as/json77).
 
-## Unreleased
+## 0.2.0 - 2026-12-21
 
 ### Added
+- **GraalVM native images.** Types marked `@JsonReflect`, and everything they contain, are
+  written to the image's reachability metadata at build time by a processor in the `json77` jar. Frameworks that know their types can call `NativeHints`
+  directly. The processor also warns when a named module does not open a package to json77.
+- **Options from text**: `Json77.builder().set("fail-on-unknown", "true")` and `settings(Map)`, with the builder's own
+  names plus `limits.*`. Unknown names are refused.
+- **`TypeRef.of(List.class, User.class)`** builds a generic type without an anonymous class, and `Json77.read(byte[], Type)`
+  joins the other reads that take a `Type`.
 - **`@JsonDefault`**: the value of a member the input leaves out, written as JSON (`@JsonDefault("20")`). Gives records
   and constructors defaults; optionally also replaces `null`. Checked when the class is first used; shown in schemas.
 - **`Inclusion.NON_DEFAULT`**: leaves out values that reading would give back anyway (equal to their `@JsonDefault`,
