@@ -48,19 +48,19 @@ Add what you need; the starter and `json77-jjwt` bring `json77` with them.
 <dependency>
     <groupId>io.github.b077as</groupId>
     <artifactId>json77</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 
 <dependency>
     <groupId>io.github.b077as</groupId>
     <artifactId>json77-spring-boot-starter</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 
 <dependency>
     <groupId>io.github.b077as</groupId>
     <artifactId>json77-jjwt</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -284,6 +284,33 @@ Annotations carry over (see above), but check responses before switching:
 - Types that rely on getters for their whole shape, such as Spring Data's `Page`, will look different. Map them to your own record.
 - Lazy ORM proxies are not handled. Return DTOs rather than entities.
 - Jackson settings made in code or `spring.jackson.*` properties do not apply; use `json77.*`.
+
+## GraalVM native image
+
+A native image must be told which classes are read by reflection. Mark the types you read and write, and list json77 as an
+annotation processor; everything they contain (members, type arguments, sealed subtypes) is included.
+
+```java
+@JsonReflect
+record Order(List<Line> lines, Payment payment) { }
+```
+
+```xml
+<annotationProcessorPaths>
+    <path>
+        <groupId>io.github.b077as</groupId>
+        <artifactId>json77</artifactId>
+        <version>0.2.0</version>
+    </path>
+</annotationProcessorPaths>
+```
+
+Types reached only through `Object`, raw types or subtypes named only at runtime cannot be seen at build time.
+
+## Options from a configuration file
+
+`Json77.builder().settings(map)` takes the builder's options as text (`naming=snake-case`, `limits.max-depth=32`), for
+applications and frameworks that are not Spring.
 
 ## Security
 
