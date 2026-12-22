@@ -37,6 +37,7 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.RecordComponent;
 import java.lang.reflect.Type;
+import java.util.LinkedHashSet;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -592,9 +593,24 @@ final class ClassModel {
         return name;
     }
 
+    /**
+     * Every interface `current` names, and those they extend, each before the ones that extend it: an annotation on an
+     * interface method counts however far up it is declared.
+     */
+    private static Set<Class<?>> interfaces(Class<?> current) {
+        Set<Class<?>> found = new LinkedHashSet<>();
+        for (Class<?> implemented : current.getInterfaces()) {
+            if (!Binder.isPlatformClass(implemented)) {
+                found.addAll(interfaces(implemented));
+                found.add(implemented);
+            }
+        }
+        return found;
+    }
+
     private void annotatedMethods(Map<String, Property> raw, Class<?> current) {
         List<Method> methods = new ArrayList<>();
-        for (Class<?> implemented : current.getInterfaces()) {
+        for (Class<?> implemented : interfaces(current)) {
             Collections.addAll(methods, implemented.getDeclaredMethods());
         }
         Collections.addAll(methods, current.getDeclaredMethods());
