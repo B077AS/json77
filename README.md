@@ -48,19 +48,19 @@ Add what you need; the starter and `json77-jjwt` bring `json77` with them.
 <dependency>
     <groupId>io.github.b077as</groupId>
     <artifactId>json77</artifactId>
-    <version>0.2.0</version>
+    <version>0.2.1</version>
 </dependency>
 
 <dependency>
     <groupId>io.github.b077as</groupId>
     <artifactId>json77-spring-boot-starter</artifactId>
-    <version>0.2.0</version>
+    <version>0.2.1</version>
 </dependency>
 
 <dependency>
     <groupId>io.github.b077as</groupId>
     <artifactId>json77-jjwt</artifactId>
-    <version>0.2.0</version>
+    <version>0.2.1</version>
 </dependency>
 ```
 
@@ -300,7 +300,7 @@ record Order(List<Line> lines, Payment payment) { }
     <path>
         <groupId>io.github.b077as</groupId>
         <artifactId>json77</artifactId>
-        <version>0.2.0</version>
+        <version>0.2.1</version>
     </path>
 </annotationProcessorPaths>
 ```

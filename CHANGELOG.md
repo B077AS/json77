@@ -6,6 +6,14 @@ they do.
 
 The latest version is the one on [Maven Central](https://central.sonatype.com/artifact/io.github.b077as/json77).
 
+## 0.2.1 - 2026-12-22
+
+### Fixed
+- **Annotations on interfaces more than one level up were ignored.** Only the interfaces a class names directly were read, so
+  `@JsonIgnore` or `@JsonSecret` on a method of an interface that one of those extends had no effect, and the value was
+  written. All superinterfaces are read now. If you relied on such an annotation being ignored (a `@JsonProperty` there
+  now adds or renames a member, and two different names for one member are refused), check the output of those types.
+
 ## 0.2.0 - 2026-12-21
 
 ### Added
